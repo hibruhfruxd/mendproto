@@ -1,7 +1,7 @@
 import json
 import logging
 import urllib.request
-from typing import Any, Dict, Iterable, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from .. import config
 
