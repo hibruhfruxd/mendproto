@@ -38,3 +38,5 @@ Thumbs.db
 
 /main.py
 /pyproject.toml
+
+.venv312/
