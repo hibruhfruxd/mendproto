@@ -1,8 +1,8 @@
-fastapi>=0.118
-uvicorn[standard]>=0.34
-sqlalchemy>=2.0.44
-pydantic>=2.12
-python-multipart>=0.0.20
+fastapi==0.165.0
+uvicorn[standard]==0.54.0
+sqlalchemy==2.1.9
+pydantic==2.14.4
+python-multipart==0.0.34
 mem0ai==2.2.1
 chromadb==1.5.9
 ollama==0.6.3

@@ -583,7 +583,7 @@ Scope: speech-to-text + real upload processing job only. Auth, TTS/voice cloning
 | Upload route: format/size/duration limits, background job, real statuses | `backend/app/routers/uploads.py` | IMPLEMENTED AND VERIFIED |
 | ffmpeg startup check (clear `logger.error`, not a crash) | `backend/app/main.py` + `stt.ffmpeg_available()` | IMPLEMENTED AND VERIFIED |
 | Approve → Mem0 (`memory.add`) + optional `options.discard_rest` | `backend/app/routers/memories.py` | IMPLEMENTED AND VERIFIED (mocked Mem0) |
-| Tests: `tests/test_stt.py`, `test_ingest.py`, `test_stt_integration.py` | | **19 new tests; 56 passed total, 3 integration skipped** |
+| Tests: `tests/test_stt.py`, `test_ingest.py`, `test_stt_integration.py` | | **19 new tests; 65 passed total, 3 integration skipped (re-verified 2026-11-19)** |
 
 Details:
 
@@ -599,7 +599,7 @@ Details:
 - Env vars added: `STT_MODEL`, `STT_DEVICE`, `STT_COMPUTE_TYPE`, `STT_LANGUAGE`, `FFMPEG_PATH`, `FFPROBE_PATH`, `UPLOAD_MAX_BYTES`, `UPLOAD_MAX_DURATION_SECONDS`, `ALLOWED_UPLOAD_EXTENSIONS`, `INGEST_CHUNK_CHARS`, `INGEST_MAX_CHUNKS`, `INGEST_CANDIDATES_PER_CHUNK` (all with defaults; see `.env.example`).
 - Model download: first real run downloads `small` (~460 MB) from Hugging Face (or set `STT_MODEL=tiny`).
 - Contract changes: none (response shapes identical). Behavioral changes: status values are now real job states; candidates endpoint now returns LLM-extracted (not canned) candidates; approving candidates now also writes them to Mem0.
-- Pinned: `faster-whisper==1.2.1` (pulls `ctranslate2==4.9.0`, `av==19.0.2`).
+- Pinned: `faster-whisper==1.2.1` (pulls `ctranslate2==4.9.0`, `av==19.0.2`). All of `requirements.txt` is now pinned with `==` (fastapi==0.165.0, uvicorn[standard]==0.54.0, sqlalchemy==2.1.9, pydantic==2.14.4, python-multipart==0.0.34, mem0ai==2.2.1, chromadb==1.5.9, ollama==0.6.3, faster-whisper==1.2.1, httpx==0.28.1, PyJWT==2.15.1, pytest==8.4.2); the full set resolves on Python 3.14 and the suite passes against it.
 
 ---
 
