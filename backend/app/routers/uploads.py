@@ -1,55 +1,17 @@
 import hashlib
-from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
-from ..config import UPLOAD_DIR
+from .. import config
 from ..database import get_db
 from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import EnhancedTextMemory, Persona, RawMemoryUpload, User
 from ..serializers import memory_out
+from ..services import ingest, stt
 
 router = APIRouter(tags=["uploads"])
-
-PIPELINE_STAGES = [
-    (0, "uploaded"),
-    (2, "queued"),
-    (4, "extracting"),
-    (6, "enhancing"),
-    (8, "embedding"),
-    (10, "ready_for_training"),
-]
-
-
-def current_stage(upload: RawMemoryUpload) -> str:
-    created = upload.created_at
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    elapsed = (datetime.now(timezone.utc) - created).total_seconds()
-    stage = PIPELINE_STAGES[0][1]
-    for seconds, name in PIPELINE_STAGES:
-        if elapsed >= seconds:
-            stage = name
-    return stage
-
-
-def ensure_placeholder_candidates(db: Session, upload: RawMemoryUpload):
-    existing = db.query(EnhancedTextMemory).filter(EnhancedTextMemory.upload_id == upload.upload_id).count()
-    if existing:
-        return
-    label = upload.original_filename or upload.source_type
-    for i in range(1, 4):
-        db.add(EnhancedTextMemory(
-            persona_id=upload.persona_id,
-            upload_id=upload.upload_id,
-            source_type=upload.source_type,
-            context_prompt=f"Candidate memory #{i} from {label} (placeholder until the ETL pipeline is connected)",
-            persona_response=f"Placeholder extracted moment #{i}",
-            approved_for_llm_training=False,
-        ))
-    db.commit()
 
 
 def get_owned_upload_or_404(db: Session, upload_id: str, user: User) -> RawMemoryUpload:
@@ -67,6 +29,7 @@ def get_owned_upload_or_404(db: Session, upload_id: str, user: User) -> RawMemor
 @router.post("/personas/{persona_id}/uploads", status_code=201)
 async def upload_memory(
     persona_id: str,
+    background_tasks: BackgroundTasks,
     source_type: str = Form("letter_note"),
     file: UploadFile | None = File(None),
     db: Session = Depends(get_db),
@@ -77,10 +40,22 @@ async def upload_memory(
     content = None
     file_hash = None
     safe_name = None
+    ext = None
     if file is not None:
-        content = await file.read()
-        file_hash = hashlib.sha256(content).hexdigest()
         safe_name = Path(file.filename or "upload.bin").name
+        ext = Path(safe_name).suffix.lower().lstrip(".")
+        if ext not in config.ALLOWED_UPLOAD_EXTENSIONS:
+            raise HTTPException(
+                status_code=415,
+                detail=f"Unsupported file type '.{ext or 'unknown'}'. Allowed: {', '.join(config.ALLOWED_UPLOAD_EXTENSIONS)}",
+            )
+        content = await file.read()
+        if len(content) > config.UPLOAD_MAX_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large ({len(content)} bytes). Limit is {config.UPLOAD_MAX_BYTES} bytes.",
+            )
+        file_hash = hashlib.sha256(content).hexdigest()
 
     upload = RawMemoryUpload(
         persona_id=persona_id,
@@ -88,43 +63,48 @@ async def upload_memory(
         source_type=source_type,
         original_filename=safe_name,
         file_sha256_hash=file_hash,
-        status="uploaded",
+        status="queued",
     )
     db.add(upload)
     db.flush()
 
     if content is not None:
-        dest = UPLOAD_DIR / f"{upload.upload_id}_{safe_name}"
+        dest = config.UPLOAD_DIR / f"{upload.upload_id}_{safe_name}"
         dest.write_bytes(content)
         upload.raw_s3_uri = str(dest)
 
+    if content is not None and ext in config.AUDIO_EXTENSIONS:
+        duration = stt.probe_duration_seconds(str(dest))
+        if duration is not None and duration > config.UPLOAD_MAX_DURATION_SECONDS:
+            db.rollback()
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise HTTPException(
+                status_code=413,
+                detail=f"Audio duration {duration:.0f}s exceeds limit of {config.UPLOAD_MAX_DURATION_SECONDS:.0f}s.",
+            )
+
     db.commit()
+    background_tasks.add_task(ingest.run_upload_job, upload.upload_id)
     return {
         "upload_id": upload.upload_id,
         "persona_id": persona_id,
         "source_type": source_type,
-        "status": upload.status,
+        "status": "queued",
     }
 
 
 @router.get("/uploads/{upload_id}/status")
 def get_upload_status(upload_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     upload = get_owned_upload_or_404(db, upload_id, current_user)
-    if upload.paused:
-        return {"status": upload.status, "error_message": upload.error_message}
-    stage = current_stage(upload)
-    if stage != upload.status:
-        upload.status = stage
-        db.commit()
-    if stage == "ready_for_training":
-        ensure_placeholder_candidates(db, upload)
-    return {"status": stage, "error_message": upload.error_message}
+    return {"status": upload.status, "error_message": upload.error_message}
 
 
 @router.post("/uploads/{upload_id}/pause")
 def pause_upload(upload_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     upload = get_owned_upload_or_404(db, upload_id, current_user)
-    upload.status = current_stage(upload)
     upload.paused = True
     db.commit()
     return True

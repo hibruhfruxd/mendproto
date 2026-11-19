@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -8,6 +9,9 @@ from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import EnhancedTextMemory, Persona, User
 from ..schemas import ApproveMemoriesRequest
 from ..serializers import memory_out
+from ..services import memory as memory_service
+
+logger = logging.getLogger("mendaly.memories")
 
 router = APIRouter(tags=["memories"])
 
@@ -65,9 +69,40 @@ def approve_memories(persona_id: str, payload: ApproveMemoriesRequest, db: Sessi
             )
             db.add(m)
             approved.append(m)
+
+    discarded = []
+    if options.get("discard_rest"):
+        keep = {
+            m.memory_id for m in approved if getattr(m, "memory_id", None)
+        }
+        doomed = (
+            db.query(EnhancedTextMemory)
+            .filter(
+                EnhancedTextMemory.persona_id == persona_id,
+                EnhancedTextMemory.approved_for_llm_training.is_(False),
+                EnhancedTextMemory.upload_id.isnot(None),
+            )
+            .all()
+        )
+        upload_ids_touched = {m.upload_id for m in approved}
+        for m in doomed:
+            if m.upload_id in upload_ids_touched and m.memory_id not in keep:
+                discarded.append(m.memory_id)
+                db.delete(m)
+
     db.commit()
     for m in approved:
         db.refresh(m)
+
+    for m in approved:
+        text = f"{m.context_prompt or ''}\n{m.persona_response or ''}".strip()
+        if not text:
+            continue
+        try:
+            memory_service.add(persona_id, text)
+        except Exception:
+            logger.warning("Mem0 add failed for memory %s", m.memory_id, exc_info=True)
+
     return [memory_out(m) for m in approved]
 
 

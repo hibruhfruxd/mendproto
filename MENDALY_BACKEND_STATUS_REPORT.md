@@ -531,7 +531,7 @@ Total to a credible beta: roughly **8–12 weeks** single senior full-stack + pa
 | Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED (upload box + flags only) |
 | AuthN/AuthZ / user isolation | IMPLEMENTED AND VERIFIED (JWT + ownership scoping) — see §20 |
 | Azure integration | NOT IMPLEMENTED (0/7) |
-| Background workers / async ETL | NOT IMPLEMENTED (time-based simulation) |
+| Async workers / upload ETL | PARTIALLY IMPLEMENTED — real BackgroundTasks job with transcribe+extract (§20); no queue/worker infrastructure yet |
 | DB schema (multi-user, multi-persona) | IMPLEMENTED AND VERIFIED |
 | Migrations | NOT IMPLEMENTED |
 | Frontend↔backend wiring | IMPLEMENTED BUT UNVERIFIED (code wiring checked; not executed in a device) |
@@ -570,7 +570,40 @@ Details:
 
 ---
 
-## 20. Security Status (2026-11-19)
+## 20. STT and Pipeline Status (2026-11-19)
+
+Scope: speech-to-text + real upload processing job only. Auth, TTS/voice cloning, and the frontend were not touched.
+
+**What was built**
+
+| Component | Location | Status |
+|---|---|---|
+| STT service (faster-whisper, CPU/int8 default, 16kHz mono via ffmpeg) | `backend/app/services/stt.py` | IMPLEMENTED BUT UNVERIFIED on this machine (ffmpeg missing here; model not downloaded) |
+| Real ingest job (queued → transcribing → extracting → ready/failed) | `backend/app/services/ingest.py` | IMPLEMENTED AND VERIFIED (mocked-STT unit tests; failure path verified end-to-end) |
+| Upload route: format/size/duration limits, background job, real statuses | `backend/app/routers/uploads.py` | IMPLEMENTED AND VERIFIED |
+| ffmpeg startup check (clear `logger.error`, not a crash) | `backend/app/main.py` + `stt.ffmpeg_available()` | IMPLEMENTED AND VERIFIED |
+| Approve → Mem0 (`memory.add`) + optional `options.discard_rest` | `backend/app/routers/memories.py` | IMPLEMENTED AND VERIFIED (mocked Mem0) |
+| Tests: `tests/test_stt.py`, `test_ingest.py`, `test_stt_integration.py` | | **19 new tests; 56 passed total, 3 integration skipped** |
+
+Details:
+
+- faster-whisper `small` on CPU + int8 (`STT_MODEL`, `STT_DEVICE`, `STT_COMPUTE_TYPE`), `STT_LANGUAGE` empty = auto-detect (hi/en/Hinglish), `beam_size=5`. Audio is converted to 16 kHz mono via the ffmpeg CLI before transcription; temp WAVs are deleted afterwards (verified by test).
+- Statuses stored in the existing `raw_memory_uploads.status` column — **no SQLite schema changes, no migrations**. No new tables/columns were needed. `error_message` records the failing stage and reason.
+- Chunking (`INGEST_CHUNK_CHARS=2000`, max `INGEST_MAX_CHUNKS=12`) → `llm.generate` JSON-mode extraction → candidates stored **unapproved** (`approved_for_llm_training=False`) for user approval. LLM unreachable ⇒ job fails cleanly at `extracting`.
+- Text files (`.txt`, `.md`) skip STT and go through extraction directly. **Deviation from spec flagged:** the spec's allowed list (wav,mp3,m4a,ogg,webm) was extended with `txt,md`, otherwise text uploads would have no valid file path. Everything else is rejected (415).
+- Duration limit enforced at upload via ffprobe (413) when available; always re-checked in the job from the converted 16 kHz WAV (job fails with clear message when ffprobe is absent).
+- `/uploads/{id}/status` shape unchanged; the fake elapsed-seconds stage machine and the three canned "Candidate memory #N" placeholders are gone.
+- `/pause` kept for API stability but **cannot stop a running job** (documented limitation).
+- Frontend note: the app currently always sends `file: null` — with no file attached the job marks the upload `ready` with 0 candidates (by design). Real audio upload requires the file picker work later (frontend untouched per scope).
+- **ffmpeg is not installed on this machine** — install it (e.g. `winget install Gyan.FFmpeg`) or set `FFMPEG_PATH`/`FFPROBE_PATH`. Startup logs a clear error; audio jobs fail at `transcribing` with a precise message; text uploads and tests are unaffected.
+- Env vars added: `STT_MODEL`, `STT_DEVICE`, `STT_COMPUTE_TYPE`, `STT_LANGUAGE`, `FFMPEG_PATH`, `FFPROBE_PATH`, `UPLOAD_MAX_BYTES`, `UPLOAD_MAX_DURATION_SECONDS`, `ALLOWED_UPLOAD_EXTENSIONS`, `INGEST_CHUNK_CHARS`, `INGEST_MAX_CHUNKS`, `INGEST_CANDIDATES_PER_CHUNK` (all with defaults; see `.env.example`).
+- Model download: first real run downloads `small` (~460 MB) from Hugging Face (or set `STT_MODEL=tiny`).
+- Contract changes: none (response shapes identical). Behavioral changes: status values are now real job states; candidates endpoint now returns LLM-extracted (not canned) candidates; approving candidates now also writes them to Mem0.
+- Pinned: `faster-whisper==1.2.1` (pulls `ctranslate2==4.9.0`, `av==19.0.2`).
+
+---
+
+## 21. Security Status (2026-11-19)
 
 Scope: authN/authZ, ownership, data-leak hygiene, repo hygiene. LLM/RAG/upload-ETL/voice code logic unchanged.
 

@@ -38,3 +38,25 @@ MEM0_LLM_MODEL = os.getenv("MEM0_LLM_MODEL", OLLAMA_MODEL)
 MEM0_EMBEDDER_MODEL = os.getenv("MEM0_EMBEDDER_MODEL", "nomic-embed-text")
 CHROMA_PATH = Path(os.getenv("CHROMA_PATH", BASE_DIR / "storage" / "chroma"))
 MEM0_HISTORY_PATH = Path(os.getenv("MEM0_HISTORY_PATH", BASE_DIR / "storage" / "mem0_history.db"))
+
+STT_MODEL = os.getenv("STT_MODEL", "small")
+STT_DEVICE = os.getenv("STT_DEVICE", "cpu")  # CPU by design — does not compete with Ollama
+STT_COMPUTE_TYPE = os.getenv("STT_COMPUTE_TYPE", "int8")
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "").strip() or None  # empty = auto-detect (hi/en/Hinglish)
+
+FFMPEG_PATH = os.getenv("FFMPEG_PATH", "ffmpeg")
+FFPROBE_PATH = os.getenv("FFPROBE_PATH", "ffprobe")
+
+UPLOAD_MAX_BYTES = int(os.getenv("UPLOAD_MAX_BYTES", str(25 * 1024 * 1024)))
+UPLOAD_MAX_DURATION_SECONDS = float(os.getenv("UPLOAD_MAX_DURATION_SECONDS", "600"))
+ALLOWED_UPLOAD_EXTENSIONS = tuple(
+    ext.strip().lower()
+    # audio (STT path) + plain-text notes/chat exports (extraction path, no STT)
+    for ext in os.getenv("ALLOWED_UPLOAD_EXTENSIONS", "wav,mp3,m4a,ogg,webm,txt,md").split(",")
+    if ext.strip()
+)
+AUDIO_EXTENSIONS = ("wav", "mp3", "m4a", "ogg", "webm")
+
+INGEST_CHUNK_CHARS = int(os.getenv("INGEST_CHUNK_CHARS", "2000"))
+INGEST_MAX_CHUNKS = int(os.getenv("INGEST_MAX_CHUNKS", "12"))
+INGEST_CANDIDATES_PER_CHUNK = int(os.getenv("INGEST_CANDIDATES_PER_CHUNK", "5"))
