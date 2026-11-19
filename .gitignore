@@ -35,3 +35,6 @@ Thumbs.db
 # IDE
 .idea/
 .vs/
+
+/main.py
+/pyproject.toml
