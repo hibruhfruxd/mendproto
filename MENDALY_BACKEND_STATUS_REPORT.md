@@ -1,4 +1,4 @@
-# Mendaly AI — Backend Technical Status Report
+﻿# Mendaly AI — Backend Technical Status Report
 
 **Audit date:** 2026-11-19
 **Auditor role:** Senior Backend Architect / AI/ML Engineer / Database Architect / Code Auditor
@@ -526,16 +526,77 @@ Total to a credible beta: roughly **8–12 weeks** single senior full-stack + pa
 | Backend framework & startup | IMPLEMENTED AND VERIFIED |
 | CRUD APIs (auth/personas/memories/uploads/chat) | IMPLEMENTED AND VERIFIED |
 | LLM reply path | PARTIALLY IMPLEMENTED; BLOCKED locally (Ollama absent) — fallback-only in practice |
-| RAG / vector search | NOT IMPLEMENTED |
+| RAG / vector search | PARTIALLY IMPLEMENTED (Mem0+Chroma wired, persona-scoped, keyword fallback; unverified until Ollama runs) — see §19 |
 | Memory learning/adaptivity/consolidation | NOT IMPLEMENTED (consent-gated store only) |
 | Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED (upload box + flags only) |
-| AuthN/AuthZ / user isolation | NOT IMPLEMENTED (dev bypass default-on) |
+| AuthN/AuthZ / user isolation | IMPLEMENTED AND VERIFIED (JWT + ownership scoping) — see §20 |
 | Azure integration | NOT IMPLEMENTED (0/7) |
 | Background workers / async ETL | NOT IMPLEMENTED (time-based simulation) |
 | DB schema (multi-user, multi-persona) | IMPLEMENTED AND VERIFIED |
 | Migrations | NOT IMPLEMENTED |
 | Frontend↔backend wiring | IMPLEMENTED BUT UNVERIFIED (code wiring checked; not executed in a device) |
-| Tests / CI | NOT IMPLEMENTED |
+| Tests / CI | Unit/integration tests IMPLEMENTED AND VERIFIED (41 passed); no CI pipeline yet |
 | Data at rest/in transit encryption | NOT IMPLEMENTED |
 
 **Do not ship, demo to external users, or load personal data into this build.** The preservation principle holds: the FastAPI app, SQLAlchemy models, Pydantic schemas, and Expo screens are sound scaffolding for the roadmap above — none of it needs discarding; it needs securing, and then the eleven missing components in §14 bolted on in the order of §17.
+
+---
+
+## 19. ML Status (2026-11-19)
+
+Scope of this phase: LLM service + Mem0/Chroma memory layer only. Auth, voice, STT/TTS, upload ETL, and the frontend were not touched here.
+
+**What was built**
+
+| Component | Location | Status |
+|---|---|---|
+| LLM service (Ollama, `generate()` + optional `generate_stream()`) | `backend/app/services/llm.py` | IMPLEMENTED BUT UNVERIFIED (unit-tested with HTTP mocked; no Ollama binary on this machine) |
+| Memory service (Mem0 + Chroma, persona-scoped) | `backend/app/services/memory.py` | IMPLEMENTED BUT UNVERIFIED (unit-tested with Mem0 mocked; integration path untested — Ollama absent) |
+| Chat wiring (search → LLM → reply, background memory add) | `backend/app/routers/chat.py`, `backend/app/persona_engine.py` | IMPLEMENTED AND VERIFIED (offline-fallback path exercised end-to-end) |
+| One-off SQLite→Mem0 backfill | `backend/scripts/backfill_memories.py` | IMPLEMENTED BUT UNVERIFIED (requires Ollama; run manually, not auto-run) |
+| Keyword memory scoring kept as fallback | `backend/app/services/memory.py` (`_sqlite_fallback_search`) | IMPLEMENTED AND VERIFIED (via tests) |
+
+Details:
+
+- LLM: `generate(system_prompt, memories, history, user_message) -> str`; model/base URL/timeout from env (`OLLAMA_MODEL` default `qwen3:4b`, `OLLAMA_BASE_URL`, `OLLAMA_TIMEOUT`). System prompt built from persona fields (name, relationship, core prompt, speaking style, tone/formality/humour/memory depth, traits, language mix, avoid-topics) in `persona_engine.py`. Memories are injected into the system message. Streaming is available via `generate_stream()` but the default path remains non-streaming.
+- Fallback: if Ollama is unreachable/empty, `llm.generate` raises `LLMUnavailableError`; `persona_engine.generate_reply` logs a warning and returns the previous rule-based reply. No crash; no silent success.
+- Mem0: open-source, self-hosted, Chroma persisted at `CHROMA_PATH` (default `backend/storage/chroma`), `history_db_path` at `MEM0_HISTORY_PATH`. Mem0's LLM = `MEM0_LLM_MODEL` (default `qwen3:4b`), embedder = `MEM0_EMBEDDER_MODEL` (default `nomic-embed-text`, `embedding_dims=768`). Every call scoped by `persona_id` passed as Mem0 `user_id`. If Mem0 init fails (e.g. Ollama not running — its embedder pings Ollama at construction), the service falls back to keyword scoring over approved SQLite memories.
+- SQLite rows keep working: `search()` falls back to the old keyword algorithm (and to approved SQLite rows when Mem0 returns no results). Chroma/Mem0 store separate from SQLite; no schema changes, no migrations.
+- Tests: `backend/tests/test_llm.py`, `test_memory.py`, `test_chat_wiring.py` — all mocked; `tests/test_ollama_integration.py` skipped unless `MENDALY_RUN_OLLAMA_TESTS=1`. **18 unit tests pass, 2 skipped.**
+- Requirements pinned: `mem0ai==2.2.1`, `chromadb==1.5.9`, `ollama==0.6.3`, `pytest==8.4.2`.
+- Not done (out of scope): real extraction/importance scoring, the upload ETL, voice, Azure. **No LLM-generated token has yet been served** — requires `ollama pull qwen3:4b && ollama pull nomic-embed-text`.
+
+**To run for real:** `ollama pull qwen3:4b` · `ollama pull nomic-embed-text` · `python scripts/backfill_memories.py` (once, loads approved SQLite memories into Mem0) · set `JWT_SECRET` · start backend.
+
+---
+
+## 20. Security Status (2026-11-19)
+
+Scope: authN/authZ, ownership, data-leak hygiene, repo hygiene. LLM/RAG/upload-ETL/voice code logic unchanged.
+
+**What changed**
+
+| Item | Status |
+|---|---|
+| JWT auth (HS256, access token, 60 min default via `JWT_EXPIRE_MINUTES`) on every route except `/health`, `/auth/signup`, `/auth/login` | IMPLEMENTED AND VERIFIED |
+| `get_current_user` dependency (`backend/app/deps.py:get_current_user`) | IMPLEMENTED AND VERIFIED |
+| `get_owned_persona_or_404` shared ownership helper (404, never 403, on foreign access) | IMPLEMENTED AND VERIFIED |
+| All personas/memories/uploads/chat queries scoped to current user | IMPLEMENTED AND VERIFIED |
+| `DEV_AUTH_BYPASS` removed entirely (no auto-provisioning; real password check always runs) | IMPLEMENTED AND VERIFIED |
+| JWT secret from `JWT_SECRET` env var; startup **RuntimeError** if missing when `ENV=production`; ephemeral dev secret + warning otherwise | IMPLEMENTED AND VERIFIED (see §13 prod-fail test) |
+| `storage/data.json` mirror removed (no more password hashes written); `jsonstore.py` deleted; `/admin/export` and `/admin/import` (unauthenticated, destructive) removed | IMPLEMENTED AND VERIFIED |
+| Account deletion now also removes upload binaries from disk | IMPLEMENTED BUT UNVERIFIED (code-reviewed; not executed destructively) |
+| `.gitignore` (db, data.json, uploads/, chroma/, .env, venv, node_modules, Expo artifacts); `.env.example` rewritten | IMPLEMENTED AND VERIFIED |
+| `PyJWT==2.15.1` added | IMPLEMENTED AND VERIFIED |
+| Tests: `backend/tests/test_security.py` — 401s on all protected routes, cross-user 404 matrix (16 cases), happy path, wrong password, invalid token, no `password_hash` in responses | IMPLEMENTED AND VERIFIED — **23 tests pass** |
+
+Security notes:
+
+- Responses never include `password_hash` (serializers expose only id/email/full_name/persona fields).
+- Signup/login responses now also include `access_token`, `token_type: "bearer"`, `expires_in`.
+- **The on-disk `backend/storage/data.json` still contains the pbkdf2 hash of the seed user** (test@mendaly.dev/test123). It is untracked and now unused; recommend deleting it manually — it was left untouched deliberately.
+- Seed still creates test@mendaly.dev/test123 on empty DB — dev credential; fine for local dev only, never for production.
+- CORS is still `*` with no credentials, and no rate limiting exists; both flagged in §11 remain open.
+- Frontend contract changes required — see the "Frontend changes needed" list in the task deliverable (send `Authorization: Bearer <token>`; login/signup responses gained `access_token`; `DEV_AUTH_BYPASS` gone; `/admin/*` removed; `data.json` mirror removed; token expiry 401s must be handled in-app).
+
+**Status labels refreshed:** AuthN/AuthZ / user isolation: IMPLEMENTED AND VERIFIED (was NOT IMPLEMENTED). Tests / CI: unit/integration tests IMPLEMENTED AND VERIFIED (no CI pipeline yet). Migrations: still NOT IMPLEMENTED. LLM reply path: unchanged (fallback-only until Ollama is installed).

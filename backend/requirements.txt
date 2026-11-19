@@ -6,4 +6,5 @@ python-multipart>=0.0.20
 mem0ai==2.2.1
 chromadb==1.5.9
 ollama==0.6.3
+PyJWT==2.15.1
 pytest==8.4.2

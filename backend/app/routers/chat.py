@@ -1,10 +1,11 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends
 from sqlalchemy.orm import Session
 
 from ..database import get_db
-from ..models import MendlyMessage, MendlySession, Persona
+from ..deps import get_current_user, get_owned_persona_or_404
+from ..models import MendlyMessage, MendlySession, Persona, User
 from ..persona_engine import generate_reply
 from ..schemas import ChatRequest
 from ..serializers import message_out
@@ -28,10 +29,8 @@ def get_or_create_session(db: Session, persona: Persona) -> MendlySession:
 
 
 @router.get("/personas/{persona_id}/messages")
-def list_messages(persona_id: str, db: Session = Depends(get_db)):
-    persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+def list_messages(persona_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    get_owned_persona_or_404(db, persona_id, current_user)
     rows = (
         db.query(MendlyMessage)
         .filter(MendlyMessage.persona_id == persona_id)
@@ -42,10 +41,8 @@ def list_messages(persona_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/personas/{persona_id}/chat")
-def send_message(persona_id: str, payload: ChatRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db)):
-    persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+def send_message(persona_id: str, payload: ChatRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    persona = get_owned_persona_or_404(db, persona_id, current_user)
 
     session = get_or_create_session(db, persona)
 

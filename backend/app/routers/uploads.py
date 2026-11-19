@@ -7,7 +7,8 @@ from sqlalchemy.orm import Session
 
 from ..config import UPLOAD_DIR
 from ..database import get_db
-from ..models import EnhancedTextMemory, Persona, RawMemoryUpload
+from ..deps import get_current_user, get_owned_persona_or_404
+from ..models import EnhancedTextMemory, Persona, RawMemoryUpload, User
 from ..serializers import memory_out
 
 router = APIRouter(tags=["uploads"])
@@ -51,16 +52,27 @@ def ensure_placeholder_candidates(db: Session, upload: RawMemoryUpload):
     db.commit()
 
 
+def get_owned_upload_or_404(db: Session, upload_id: str, user: User) -> RawMemoryUpload:
+    upload = (
+        db.query(RawMemoryUpload)
+        .join(Persona, Persona.persona_id == RawMemoryUpload.persona_id)
+        .filter(RawMemoryUpload.upload_id == upload_id, Persona.user_id == user.user_id)
+        .first()
+    )
+    if not upload:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    return upload
+
+
 @router.post("/personas/{persona_id}/uploads", status_code=201)
 async def upload_memory(
     persona_id: str,
     source_type: str = Form("letter_note"),
     file: UploadFile | None = File(None),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+    get_owned_persona_or_404(db, persona_id, current_user)
 
     content = None
     file_hash = None
@@ -72,7 +84,7 @@ async def upload_memory(
 
     upload = RawMemoryUpload(
         persona_id=persona_id,
-        user_id=persona.user_id,
+        user_id=current_user.user_id,
         source_type=source_type,
         original_filename=safe_name,
         file_sha256_hash=file_hash,
@@ -96,10 +108,8 @@ async def upload_memory(
 
 
 @router.get("/uploads/{upload_id}/status")
-def get_upload_status(upload_id: str, db: Session = Depends(get_db)):
-    upload = db.query(RawMemoryUpload).filter(RawMemoryUpload.upload_id == upload_id).first()
-    if not upload:
-        raise HTTPException(status_code=404, detail="Upload not found")
+def get_upload_status(upload_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    upload = get_owned_upload_or_404(db, upload_id, current_user)
     if upload.paused:
         return {"status": upload.status, "error_message": upload.error_message}
     stage = current_stage(upload)
@@ -112,10 +122,8 @@ def get_upload_status(upload_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/uploads/{upload_id}/pause")
-def pause_upload(upload_id: str, db: Session = Depends(get_db)):
-    upload = db.query(RawMemoryUpload).filter(RawMemoryUpload.upload_id == upload_id).first()
-    if not upload:
-        raise HTTPException(status_code=404, detail="Upload not found")
+def pause_upload(upload_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    upload = get_owned_upload_or_404(db, upload_id, current_user)
     upload.status = current_stage(upload)
     upload.paused = True
     db.commit()
@@ -123,10 +131,8 @@ def pause_upload(upload_id: str, db: Session = Depends(get_db)):
 
 
 @router.get("/uploads/{upload_id}/candidates")
-def get_candidates(upload_id: str, db: Session = Depends(get_db)):
-    upload = db.query(RawMemoryUpload).filter(RawMemoryUpload.upload_id == upload_id).first()
-    if not upload:
-        raise HTTPException(status_code=404, detail="Upload not found")
+def get_candidates(upload_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    upload = get_owned_upload_or_404(db, upload_id, current_user)
     rows = (
         db.query(EnhancedTextMemory)
         .filter(EnhancedTextMemory.upload_id == upload_id, EnhancedTextMemory.approved_for_llm_training.is_(False))

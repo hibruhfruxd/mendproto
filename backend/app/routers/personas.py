@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import Persona, PersonaConsentLog, PersonaSynthesizedProfile, User
 from ..schemas import CreatePersonaRequest
 from ..serializers import persona_out
@@ -9,24 +10,17 @@ from ..serializers import persona_out
 router = APIRouter(tags=["personas"])
 
 
-def get_persona_or_404(db: Session, persona_id: str) -> Persona:
-    persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
-    return persona
-
-
 @router.get("/users/{user_id}/personas")
-def list_personas(user_id: str, db: Session = Depends(get_db)):
-    if not db.query(User).filter(User.user_id == user_id).first():
+def list_personas(user_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if user_id != current_user.user_id:
         raise HTTPException(status_code=404, detail="User not found")
-    rows = db.query(Persona).filter(Persona.user_id == user_id).order_by(Persona.created_at.desc()).all()
+    rows = db.query(Persona).filter(Persona.user_id == current_user.user_id).order_by(Persona.created_at.desc()).all()
     return [persona_out(p) for p in rows]
 
 
 @router.post("/users/{user_id}/personas", status_code=201)
-def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = Depends(get_db)):
-    if not db.query(User).filter(User.user_id == user_id).first():
+def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if user_id != current_user.user_id:
         raise HTTPException(status_code=404, detail="User not found")
     draft = payload.draft
     consent = payload.consent
@@ -34,7 +28,7 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
     consent_verified = bool(consent.owns_data_rights and consent.acknowledges_ai_not_real_person)
 
     persona = Persona(
-        user_id=user_id,
+        user_id=current_user.user_id,
         display_name=name,
         relationship_label=draft.relationship,
         avatar_initial=(name[:1] or "?").upper(),
@@ -45,7 +39,7 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
 
     db.add(PersonaConsentLog(
         persona_id=persona.persona_id,
-        user_id=user_id,
+        user_id=current_user.user_id,
         owns_data_rights=consent.owns_data_rights,
         acknowledges_ai_not_real_person=consent.acknowledges_ai_not_real_person,
     ))
@@ -68,8 +62,8 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
 
 
 @router.delete("/personas/{persona_id}")
-def delete_persona(persona_id: str, db: Session = Depends(get_db)):
-    persona = get_persona_or_404(db, persona_id)
+def delete_persona(persona_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    persona = get_owned_persona_or_404(db, persona_id, current_user)
     db.delete(persona)
     db.commit()
     return True

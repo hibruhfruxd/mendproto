@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from ..database import get_db
+from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import EnhancedTextMemory, Persona, User
 from ..schemas import ApproveMemoriesRequest
 from ..serializers import memory_out
@@ -12,13 +13,13 @@ router = APIRouter(tags=["memories"])
 
 
 @router.get("/users/{user_id}/memories")
-def list_memories(user_id: str, db: Session = Depends(get_db)):
-    if not db.query(User).filter(User.user_id == user_id).first():
+def list_memories(user_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    if user_id != current_user.user_id:
         raise HTTPException(status_code=404, detail="User not found")
     rows = (
         db.query(EnhancedTextMemory)
         .join(Persona, Persona.persona_id == EnhancedTextMemory.persona_id)
-        .filter(Persona.user_id == user_id, EnhancedTextMemory.approved_for_llm_training.is_(True))
+        .filter(Persona.user_id == current_user.user_id, EnhancedTextMemory.approved_for_llm_training.is_(True))
         .order_by(EnhancedTextMemory.approved_at.desc())
         .all()
     )
@@ -26,10 +27,8 @@ def list_memories(user_id: str, db: Session = Depends(get_db)):
 
 
 @router.post("/personas/{persona_id}/memories/approve")
-def approve_memories(persona_id: str, payload: ApproveMemoriesRequest, db: Session = Depends(get_db)):
-    persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
-    if not persona:
-        raise HTTPException(status_code=404, detail="Persona not found")
+def approve_memories(persona_id: str, payload: ApproveMemoriesRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    get_owned_persona_or_404(db, persona_id, current_user)
 
     options = payload.options or {}
 
@@ -73,8 +72,13 @@ def approve_memories(persona_id: str, payload: ApproveMemoriesRequest, db: Sessi
 
 
 @router.delete("/memories/{memory_id}")
-def revoke_memory(memory_id: str, db: Session = Depends(get_db)):
-    m = db.query(EnhancedTextMemory).filter(EnhancedTextMemory.memory_id == memory_id).first()
+def revoke_memory(memory_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    m = (
+        db.query(EnhancedTextMemory)
+        .join(Persona, Persona.persona_id == EnhancedTextMemory.persona_id)
+        .filter(EnhancedTextMemory.memory_id == memory_id, Persona.user_id == current_user.user_id)
+        .first()
+    )
     if not m:
         raise HTTPException(status_code=404, detail="Memory not found")
     db.delete(m)

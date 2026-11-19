@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from app.main import app
 
 
-def test_chat_endpoint_uses_llm_and_returns_reply(monkeypatch, user_and_persona):
+def test_chat_endpoint_uses_llm_and_returns_reply(monkeypatch, user_and_persona, auth_headers):
     _, persona = user_and_persona
 
     from app.routers import chat as chat_module
@@ -16,7 +16,7 @@ def test_chat_endpoint_uses_llm_and_returns_reply(monkeypatch, user_and_persona)
     monkeypatch.setattr(chat_module.memory_service, "add", memory_add)
 
     client = TestClient(app)
-    res = client.post(f"/personas/{persona.persona_id}/chat", json={"text": "hello amma"})
+    res = client.post(f"/personas/{persona.persona_id}/chat", json={"text": "hello amma"}, headers=auth_headers)
     assert res.status_code == 200
     assert res.json() == {"reply": " Sit, I made chai. "}
     memory_add.assert_called_once()
@@ -24,7 +24,7 @@ def test_chat_endpoint_uses_llm_and_returns_reply(monkeypatch, user_and_persona)
     assert args[0] == persona.persona_id
 
 
-def test_chat_llm_failure_falls_back_to_offline_reply(monkeypatch, user_and_persona):
+def test_chat_llm_failure_falls_back_to_offline_reply(monkeypatch, user_and_persona, auth_headers):
     _, persona = user_and_persona
 
     from app.services import llm as llm_module
@@ -36,6 +36,6 @@ def test_chat_llm_failure_falls_back_to_offline_reply(monkeypatch, user_and_pers
     monkeypatch.setattr("app.routers.chat.memory_service.add", MagicMock(return_value=True))
 
     client = TestClient(app)
-    res = client.post(f"/personas/{persona.persona_id}/chat", json={"text": "hello"})
+    res = client.post(f"/personas/{persona.persona_id}/chat", json={"text": "hello"}, headers=auth_headers)
     assert res.status_code == 200
     assert "offline reply" in res.json()["reply"]
