@@ -26,6 +26,7 @@ import {
     PersonaReadyScreen,
 } from './src/screens/PersonaMakerScreens';
 import { PersonaChatScreen } from './src/screens/PersonaChatScreen';
+import { VoiceConsentScreen } from './src/screens/VoiceConsentScreen';
 
 const Stack = createNativeStackNavigator();
 const Tabs = createBottomTabNavigator();
@@ -158,8 +159,16 @@ function MainTabs() {
 }
 
 function Root() {
-    const { user, consentDone } = useApp();
+    const { user, consentDone, booting } = useApp();
     const { colors } = useTheme();
+
+    if (booting) {
+        return (
+            <View style={{ flex: 1, backgroundColor: colors.background, alignItems: 'center', justifyContent: 'center' }}>
+                <Text style={{ color: colors.textMuted, fontSize: 16 }}>Mendaly…</Text>
+            </View>
+        );
+    }
 
     const screenOptions = useMemo(
         () => ({
@@ -197,6 +206,7 @@ function Root() {
             <Stack.Screen name="PersonaBoundaries" component={PersonaBoundariesScreen} />
             <Stack.Screen name="PersonaReady" component={PersonaReadyScreen} />
             <Stack.Screen name="PersonaChat" component={PersonaChatScreen} />
+            <Stack.Screen name="VoiceConsent" component={VoiceConsentScreen} />
             <Stack.Screen name="Privacy" component={PrivacyScreen} />
             <Stack.Screen name="Settings" component={SettingsScreen} />
         </Stack.Navigator>

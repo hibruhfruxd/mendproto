@@ -15,6 +15,10 @@
         "foregroundImage": "./assets/logo.jpeg",
         "backgroundColor": "#000000"
       }
-    }
+    },
+    "plugins": [
+      "expo-audio",
+      "expo-secure-store"
+    ]
   }
 }

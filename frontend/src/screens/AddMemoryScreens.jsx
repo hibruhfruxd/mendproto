@@ -1,24 +1,36 @@
 import React, { useEffect, useState } from 'react';
-import { View, Text, Alert } from 'react-native';
+import { View, Text, Alert, ActivityIndicator } from 'react-native';
+import * as DocumentPicker from 'expo-document-picker';
+import {
+    useAudioRecorder,
+    useAudioRecorderState,
+    AudioModule,
+    RecordingPresets,
+    setAudioModeAsync,
+} from 'expo-audio';
 import { useApp } from '../context/AppContext';
+import { useTheme } from '../context/ThemeContext';
 import { api } from '../api';
 import { Screen, Header, Title, Body, Caption, Card, Chip, Row, Button, Empty } from '../components/ui';
 import { C } from '../theme';
-import { SOURCE_LABEL, UPLOAD_CONSENT } from '../utils';
+import { SOURCE_LABEL } from '../utils';
 
-const SOURCES = [
-    { type: 'chat_export', title: 'Chat export', sub: 'WhatsApp or Telegram' },
-    { type: 'voice_note', title: 'Voice recording', sub: 'Record or upload' },
-    { type: 'call_recording', title: 'Call recording', sub: 'Two-way audio' },
-    { type: 'video', title: 'Video', sub: 'Audio is extracted' },
-    { type: 'letter_note', title: 'Letters and notes', sub: 'PDF, text or photo' },
+const TEXT_TYPES = [
+    { type: 'chat_export', title: 'Chat export', sub: 'Pick a .txt or .md file', mode: 'text' },
+    { type: 'letter_note', title: 'Letters and notes', sub: 'Pick a .txt or .md file', mode: 'text' },
+    { type: 'voice_note', title: 'Voice recording', sub: 'Record now or pick an audio file', mode: 'audio' },
+    { type: 'call_recording', title: 'Call recording', sub: 'Pick an audio file or record', mode: 'audio' },
 ];
+
+const AUDIO_PICKER = ['audio/wav', 'audio/x-wav', 'audio/mpeg', 'audio/mp3', 'audio/mp4', 'audio/x-m4a', 'audio/m4a', 'audio/aac', 'audio/ogg', 'audio/webm'];
+const TEXT_PICKER = ['text/plain', 'text/markdown', 'text/x-markdown', 'application/octet-stream'];
 
 export function AddMemoryScreen({ navigation }) {
     const { personas, resetDraft } = useApp();
     const [consent, setConsent] = useState(false);
     const [chosenId, setChosenId] = useState(null);
     const activeId = chosenId ?? personas[0]?.persona_id;
+    const [navigating, setNavigating] = useState(false);
 
     if (personas.length === 0) {
         return (
@@ -38,9 +50,12 @@ export function AddMemoryScreen({ navigation }) {
         );
     }
 
-    const start = (sourceType) => {
+    const start = (sourceType, mode) => {
         if (!consent) return Alert.alert('Confirm consent', 'Tick the consent box first.');
-        navigation.navigate('Processing', { personaId: activeId, sourceType });
+        if (navigating) return;
+        setNavigating(true);
+        navigation.navigate('Processing', { personaId: activeId, sourceType, mode });
+        setNavigating(false);
     };
 
     return (
@@ -68,8 +83,8 @@ export function AddMemoryScreen({ navigation }) {
                 onValueChange={setConsent}
             />
 
-            {SOURCES.map((s) => (
-                <Card key={s.type} onPress={() => start(s.type)}>
+            {TEXT_TYPES.map((s) => (
+                <Card key={s.type} onPress={() => start(s.type, s.mode)}>
                     <Text style={{ color: C.cream, fontSize: 15, fontWeight: '600' }}>{s.title}</Text>
                     <Caption>{s.sub}</Caption>
                 </Card>
@@ -78,43 +93,126 @@ export function AddMemoryScreen({ navigation }) {
     );
 }
 
-const STAGES = [
-    ['uploaded', 'Uploaded'],
-    ['queued', 'Queued'],
-    ['extracting', 'Extracting text and audio'],
-    ['enhancing', 'Cleaning and enhancing'],
-    ['embedding', 'Building memory index'],
-    ['ready_for_training', 'Ready to review'],
-];
+const AUDIO_STATUS_STAGES = ['queued', 'transcribing', 'extracting', 'ready'];
+const TEXT_STATUS_STAGES = ['queued', 'extracting', 'ready'];
+
+function RecordingPanel({ onRecorded, disabled }) {
+    const { colors } = useTheme();
+    const audioRecorder = useAudioRecorder({ ...RecordingPresets.HIGH_QUALITY, directory: 'document' });
+    const recorderState = useAudioRecorderState(audioRecorder);
+    const [permissionDenied, setPermissionDenied] = useState(false);
+    const [elapsed, setElapsed] = useState(0);
+
+    useEffect(() => {
+        (async () => {
+            const res = await AudioModule.requestRecordingPermissionsAsync();
+            if (!res.granted) setPermissionDenied(true);
+            await setAudioModeAsync({ playsInSilentMode: true, allowsRecording: true }).catch(() => {});
+        })();
+    }, []);
+
+    useEffect(() => {
+        if (!recorderState.isRecording) {
+            setElapsed(0);
+            return undefined;
+        }
+        const t = setInterval(() => setElapsed((e) => e + 1), 1000);
+        return () => clearInterval(t);
+    }, [recorderState.isRecording]);
+
+    if (permissionDenied) {
+        return <Caption style={{ marginVertical: 12, color: colors.danger }}>Microphone permission denied. Enable it in system settings to record.</Caption>;
+    }
+
+    const startRecording = async () => {
+        try {
+            await audioRecorder.prepareToRecordAsync();
+            audioRecorder.record();
+        } catch (e) {
+            Alert.alert('Could not start recording', e.message);
+        }
+    };
+
+    const stopRecording = async () => {
+        try {
+            await audioRecorder.stop();
+            const uri = audioRecorder.uri;
+            if (!uri) {
+                Alert.alert('Recording failed', 'No audio file was produced.');
+                return;
+            }
+            onRecorded({ uri, name: `recording-${Date.now()}.m4a`, mimeType: 'audio/x-m4a' });
+        } catch (e) {
+            Alert.alert('Could not stop recording', e.message);
+        }
+    };
+
+    if (recorderState.isRecording) {
+        return (
+            <View style={{ marginVertical: 12 }}>
+                <Caption style={{ marginBottom: 8 }}>Recording… {elapsed}s</Caption>
+                <Button title="Stop and upload" onPress={stopRecording} disabled={disabled} />
+            </View>
+        );
+    }
+
+    return (
+        <View style={{ marginVertical: 12 }}>
+            <Button title="Record audio now" variant="secondary" onPress={startRecording} disabled={disabled} />
+        </View>
+    );
+}
 
 export function ProcessingScreen({ route, navigation }) {
-    const { personaId, sourceType } = route.params;
+    const { personaId, sourceType, mode } = route.params;
     const [upload, setUpload] = useState(null);
-    const [status, setStatus] = useState('uploaded');
+    const [status, setStatus] = useState(null);
     const [error, setError] = useState(null);
+    const [uploading, setUploading] = useState(false);
+    const [failedStage, setFailedStage] = useState(null);
+
+    const isAudio = mode === 'audio';
+    const stages = isAudio ? AUDIO_STATUS_STAGES : TEXT_STATUS_STAGES;
+
+    const doUpload = async (file) => {
+        setError(null);
+        setUploading(true);
+        try {
+            const u = await api.uploadMemory({ personaId, sourceType, file });
+            setUpload(u);
+            setStatus(u.status);
+        } catch (e) {
+            const title = e.status === 413 ? 'File too large' : e.status === 415 ? 'Unsupported file type' : 'Upload failed';
+            setError(`${title}: ${e.message}`);
+        } finally {
+            setUploading(false);
+        }
+    };
+
+    const pickText = async () => {
+        const res = await DocumentPicker.getDocumentAsync({ type: TEXT_PICKER, copyToCacheDirectory: true });
+        if (res.canceled || !res.assets?.length) return;
+        const asset = res.assets[0];
+        await doUpload({ uri: asset.uri, name: asset.name, mimeType: asset.mimeType ?? 'text/plain' });
+    };
+
+    const pickAudio = async () => {
+        const res = await DocumentPicker.getDocumentAsync({ type: AUDIO_PICKER, copyToCacheDirectory: true });
+        if (res.canceled || !res.assets?.length) return;
+        const asset = res.assets[0];
+        await doUpload({ uri: asset.uri, name: asset.name, mimeType: asset.mimeType ?? 'audio/mp4' });
+    };
 
     useEffect(() => {
-        let alive = true;
-        api
-            .uploadMemory({ personaId, sourceType, file: null, consent: UPLOAD_CONSENT })
-            .then((u) => {
-                if (!alive) return;
-                setUpload(u);
-                setStatus(u.status);
-            })
-            .catch((e) => alive && setError(e.message));
-        return () => {
-            alive = false;
-        };
-    }, [personaId, sourceType]);
-
-    useEffect(() => {
-        if (!upload || status === 'ready_for_training' || status === 'failed') return;
+        if (!upload || status === 'ready' || status === 'failed') return undefined;
         const t = setInterval(async () => {
             try {
                 const s = await api.getUploadStatus(upload.upload_id);
                 setStatus(s.status);
-                if (s.error_message) setError(s.error_message);
+                if (s.status === 'failed') {
+                    setFailedStage(s.status);
+                    setError(s.error_message ?? 'Processing failed.');
+                }
             } catch (e) {
                 setError(e.message);
             }
@@ -122,43 +220,65 @@ export function ProcessingScreen({ route, navigation }) {
         return () => clearInterval(t);
     }, [upload, status]);
 
-    const idx = STAGES.findIndex(([k]) => k === status);
+    const idx = stages.findIndex((k) => k === status);
 
     return (
         <Screen scroll>
             <Header title="Reading your upload" onBack={navigation.goBack} />
             <Title>{SOURCE_LABEL[sourceType]}</Title>
-            <Body style={{ marginBottom: 20 }}>
-                Processing runs on the backend pipeline. You can leave this screen and come back.
+            <Body style={{ marginBottom: 12 }}>
+                Processing runs on the backend. You can leave this screen and come back.
             </Body>
 
-            {STAGES.map(([key, label], i) => (
-                <View key={key} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
-                    <Text style={{ color: i < idx ? C.terracotta : i === idx ? C.cream : C.mist, width: 22 }}>
-                        {i < idx ? '✓' : i === idx ? '•' : '○'}
-                    </Text>
-                    <Caption style={{ color: i <= idx ? C.cream : C.mist }}>{label}</Caption>
+            {!upload && (
+                <>
+                    {isAudio ? (
+                        <>
+                            <Caption style={{ marginBottom: 8 }}>Record something, or pick an audio file (wav, mp3, m4a, ogg, webm — up to 25 MB / 10 min):</Caption>
+                            <RecordingPanel onRecorded={doUpload} disabled={uploading} />
+                            <Button title="Pick an audio file" variant="secondary" onPress={pickAudio} disabled={uploading} style={{ marginTop: 8 }} />
+                        </>
+                    ) : (
+                        <>
+                            <Caption style={{ marginBottom: 8 }}>Pick a .txt or .md file (up to 25 MB):</Caption>
+                            <Button title="Pick a text file" onPress={pickText} disabled={uploading} />
+                        </>
+                    )}
+                </>
+            )}
+
+            {uploading && (
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginVertical: 12 }}>
+                    <ActivityIndicator color={C.terracotta} />
+                    <Caption style={{ marginLeft: 8 }}>Uploading…</Caption>
                 </View>
-            ))}
+            )}
+
+            {upload && (
+                <>
+                    {stages.map((key) => (
+                        <View key={key} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 12 }}>
+                            <Text style={{ color: key === status ? C.cream : idx > stages.indexOf(key) ? C.terracotta : C.mist, width: 22 }}>
+                                {idx > stages.indexOf(key) ? '✓' : key === status ? '•' : '○'}
+                            </Text>
+                            <Caption style={{ color: idx >= stages.indexOf(key) ? C.cream : C.mist }}>
+                                {key === 'queued' ? 'Queued' : key === 'transcribing' ? 'Transcribing audio' : key === 'extracting' ? 'Extracting memories' : 'Ready to review'}
+                            </Caption>
+                        </View>
+                    ))}
+                </>
+            )}
 
             {!!error && <Caption style={{ color: C.terracotta, marginTop: 8 }}>{error}</Caption>}
-            {!upload && !error && <Caption style={{ marginTop: 8 }}>Creating upload…</Caption>}
+            {upload && status === 'failed' && (
+                <Caption style={{ marginTop: 8 }}>The backend reported the stage it failed at — see the message above.</Caption>
+            )}
 
             <Button
                 title="Review memories"
-                disabled={status !== 'ready_for_training' || !upload}
+                disabled={status !== 'ready' || !upload}
                 onPress={() => navigation.replace('MemoryReview', { uploadId: upload.upload_id, personaId })}
                 style={{ marginTop: 20 }}
-            />
-            <Button
-                title="Pause"
-                variant="secondary"
-                disabled={!upload}
-                onPress={async () => {
-                    await api.pauseUpload(upload.upload_id);
-                    Alert.alert('Paused', 'Processing will pause after the current step.');
-                }}
-                style={{ marginTop: 12 }}
             />
         </Screen>
     );
@@ -169,8 +289,9 @@ export function MemoryReviewScreen({ route, navigation }) {
     const { approveMemories } = useApp();
     const [items, setItems] = useState([]);
     const [picked, setPicked] = useState({});
-    const [opts, setOpts] = useState({ redactNames: true, blurFaces: false, hideDates: false });
+    const [opts, setOpts] = useState({ hideDates: false });
     const [saving, setSaving] = useState(false);
+    const [error, setError] = useState(null);
 
     useEffect(() => {
         api
@@ -179,7 +300,7 @@ export function MemoryReviewScreen({ route, navigation }) {
                 setItems(list);
                 setPicked(Object.fromEntries(list.map((i) => [i.memory_id, true])));
             })
-            .catch((e) => Alert.alert('Could not load memories', e.message));
+            .catch((e) => setError(e.message));
     }, [uploadId]);
 
     const chosen = items.filter((i) => picked[i.memory_id]);
@@ -188,21 +309,27 @@ export function MemoryReviewScreen({ route, navigation }) {
     const save = async () => {
         try {
             setSaving(true);
-            await approveMemories(personaId, chosen, opts);
+            setError(null);
+            await approveMemories(personaId, chosen, { ...opts, discard_rest: true });
+            Alert.alert('Saved', `${chosen.length} ${chosen.length === 1 ? 'memory' : 'memories'} kept and added to the persona's memory.`);
             toMain();
         } catch (e) {
             setSaving(false);
-            Alert.alert('Could not save', e.message);
+            setError(e.message);
         }
     };
 
     return (
         <Screen scroll>
             <Header title="Review before saving" onBack={navigation.goBack} />
-            <Body style={{ marginBottom: 16 }}>Switch off anything you do not want kept.</Body>
+            <Body style={{ marginBottom: 16 }}>
+                Switch off anything you do not want kept. Approved memories are saved into the persona's memory layer; rejected ones are discarded.
+            </Body>
+
+            {!!error && <Caption style={{ color: C.terracotta, marginBottom: 12 }}>{error}</Caption>}
 
             {items.length === 0 ? (
-                <Empty text="Nothing to review yet. The pipeline has not produced memories for this upload." />
+                <Empty text="Nothing to review yet. The backend has not produced memories for this upload." />
             ) : (
                 items.map((i) => (
                     <Row
@@ -216,12 +343,10 @@ export function MemoryReviewScreen({ route, navigation }) {
             )}
 
             <Caption style={{ marginVertical: 12 }}>Privacy options</Caption>
-            <Row title="Redact names" value={opts.redactNames} onValueChange={(v) => setOpts((o) => ({ ...o, redactNames: v }))} />
-            <Row title="Blur faces" value={opts.blurFaces} onValueChange={(v) => setOpts((o) => ({ ...o, blurFaces: v }))} />
             <Row title="Hide dates" value={opts.hideDates} onValueChange={(v) => setOpts((o) => ({ ...o, hideDates: v }))} />
 
             <Button
-                title={`Save ${chosen.length} memories`}
+                title={`Approve ${chosen.length} ${chosen.length === 1 ? 'memory' : 'memories'}`}
                 disabled={chosen.length === 0 || saving}
                 onPress={save}
                 style={{ marginTop: 16 }}

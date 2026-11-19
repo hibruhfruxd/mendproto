@@ -1,17 +1,71 @@
 // Frontend API client — talks to the FastAPI backend in ../backend.
-// Set EXPO_PUBLIC_API_URL to point at a different backend, e.g. in frontend/.env:
+// Point EXPO_PUBLIC_API_URL at your backend, e.g. in frontend/.env:
 //   EXPO_PUBLIC_API_URL=http://192.168.1.5:8000
+
+import * as SecureStore from 'expo-secure-store';
 
 export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? 'http://localhost:8000';
 
+const TOKEN_KEY = 'mendaly.token';
+const USER_KEY = 'mendaly.user';
+
+let unauthorizedHandler = null;
+export const setUnauthorizedHandler = (fn) => {
+    unauthorizedHandler = fn;
+};
+
+export const authStore = {
+    saveSession: async (user, token) => {
+        await SecureStore.setItemAsync(TOKEN_KEY, token);
+        await SecureStore.setItemAsync(USER_KEY, JSON.stringify(user));
+    },
+    loadSession: async () => {
+        const [token, raw] = await Promise.all([
+            SecureStore.getItemAsync(TOKEN_KEY),
+            SecureStore.getItemAsync(USER_KEY),
+        ]);
+        if (!token) return null;
+        let user = null;
+        try {
+            user = raw ? JSON.parse(raw) : null;
+        } catch {
+            user = null;
+        }
+        return { token, user };
+    },
+    clearSession: async () => {
+        await SecureStore.deleteItemAsync(TOKEN_KEY);
+        await SecureStore.deleteItemAsync(USER_KEY);
+    },
+    getToken: () => SecureStore.getItemAsync(TOKEN_KEY),
+};
+
+export class ApiError extends Error {
+    constructor(message, status) {
+        super(message);
+        this.status = status;
+    }
+}
+
+async function authorizedHeaders(extra = {}) {
+    const token = await SecureStore.getItemAsync(TOKEN_KEY);
+    return {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...extra,
+    };
+}
+
 async function request(path, options = {}) {
-    const res = await fetch(`${API_BASE_URL}${path}`, {
-        headers: { 'Content-Type': 'application/json' },
-        ...options,
-    });
+    const headers = await authorizedHeaders(options.headers ?? {});
+    const res = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
+    if (res.status === 401) {
+        unauthorizedHandler?.();
+        throw new ApiError('Your session expired. Please log in again.', 401);
+    }
     if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail ?? `Request failed (${res.status})`);
+        throw new ApiError(body.detail ?? `Request failed (${res.status})`, res.status);
     }
     return res.json();
 }
@@ -38,6 +92,9 @@ export const api = {
     deletePersona: (personaId) =>
         request(`/personas/${personaId}`, { method: 'DELETE' }),
 
+    setPersonaVoice: (personaId, enabled) =>
+        request(`/personas/${personaId}/voice`, { method: 'POST', body: JSON.stringify({ enabled }) }),
+
     listMemories: (userId) =>
         request(`/users/${userId}/memories`),
 
@@ -48,6 +105,7 @@ export const api = {
         request(`/memories/${memoryId}`, { method: 'DELETE' }),
 
     uploadMemory: async ({ personaId, sourceType, file }) => {
+        const token = await SecureStore.getItemAsync(TOKEN_KEY);
         const form = new FormData();
         form.append('source_type', sourceType);
         if (file) {
@@ -57,10 +115,21 @@ export const api = {
                 type: file.mimeType ?? file.type ?? 'application/octet-stream',
             });
         }
-        const res = await fetch(`${API_BASE_URL}/personas/${personaId}/uploads`, { method: 'POST', body: form });
+        const res = await fetch(`${API_BASE_URL}/personas/${personaId}/uploads`, {
+            method: 'POST',
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+            body: form,
+        });
+        if (res.status === 401) {
+            unauthorizedHandler?.();
+            throw new ApiError('Your session expired. Please log in again.', 401);
+        }
         if (!res.ok) {
             const body = await res.json().catch(() => ({}));
-            throw new Error(body.detail ?? `Request failed (${res.status})`);
+            const detail = body.detail ?? `Request failed (${res.status})`;
+            if (res.status === 413) throw new ApiError(`File too large: ${detail}`, 413);
+            if (res.status === 415) throw new ApiError(`Unsupported file type: ${detail}`, 415);
+            throw new ApiError(detail, res.status);
         }
         return res.json();
     },
@@ -77,8 +146,28 @@ export const api = {
     listMessages: (personaId) =>
         request(`/personas/${personaId}/messages`),
 
-    sendMessage: ({ personaId, text }) =>
-        request(`/personas/${personaId}/chat`, { method: 'POST', body: JSON.stringify({ text }) }),
+    sendMessage: ({ personaId, text, voice }) =>
+        request(`/personas/${personaId}/chat`, { method: 'POST', body: JSON.stringify({ text, voice: !!voice }) }),
+
+    // Poll the audio endpoint for a generated voice reply.
+    // Returns { status: 'processing' | 'ready' | 'failed', error? }
+    pollMessageAudio: async (personaId, messageId) => {
+        const token = await SecureStore.getItemAsync(TOKEN_KEY);
+        const res = await fetch(`${API_BASE_URL}/personas/${personaId}/messages/${messageId}/audio`, {
+            headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (res.status === 401) {
+            unauthorizedHandler?.();
+            return { status: 'failed', error: 'Your session expired. Please log in again.' };
+        }
+        if (res.status === 202) return { status: 'processing' };
+        if (res.status === 200) return { status: 'ready' };
+        const body = await res.json().catch(() => ({}));
+        return { status: 'failed', error: body.error ?? `Audio unavailable (${res.status})` };
+    },
+
+    messageAudioUrl: (personaId, messageId) =>
+        `${API_BASE_URL}/personas/${personaId}/messages/${messageId}/audio`,
 
     exportData: (userId) =>
         request(`/users/${userId}/export`, { method: 'POST' }),

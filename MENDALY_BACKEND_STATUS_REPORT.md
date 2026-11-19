@@ -528,7 +528,7 @@ Total to a credible beta: roughly **8–12 weeks** single senior full-stack + pa
 | LLM reply path | PARTIALLY IMPLEMENTED; BLOCKED locally (Ollama absent) — fallback-only in practice |
 | RAG / vector search | PARTIALLY IMPLEMENTED (Mem0+Chroma wired, persona-scoped, keyword fallback; unverified until Ollama runs) — see §19 |
 | Memory learning/adaptivity/consolidation | NOT IMPLEMENTED (consent-gated store only) |
-| Voice/audio/STT/TTS/cloning | STT IMPLEMENTED AND VERIFIED; TTS IMPLEMENTED BUT UNVERIFIED (stub-verified; see §21); cloning never actually run |
+| Voice/audio/STT/TTS/cloning | STT IMPLEMENTED AND VERIFIED; TTS IMPLEMENTED BUT UNVERIFIED (stub-verified; see §21); cloning never actually run; frontend voice flow wired (§22) |
 | AuthN/AuthZ / user isolation | IMPLEMENTED AND VERIFIED (JWT + ownership scoping) — see §20 |
 | Azure integration | NOT IMPLEMENTED (0/7) |
 | Async workers / upload ETL | PARTIALLY IMPLEMENTED — real BackgroundTasks job with transcribe+extract (§20); no queue/worker infrastructure yet |
@@ -640,7 +640,44 @@ The old roll-up voice row **"Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED"** sh
 
 ---
 
-## 22. Security Status (2026-11-19)
+## 22. Frontend Status (2026-11-19)
+
+Scope: frontend wiring only. Backend behavior was not changed; no backend files touched. The app is an **Expo SDK 58 / React Native 0.88.1** project (JavaScript).
+
+**What was built**
+
+| Area | Location | Status |
+|---|---|---|
+| JWT session in `expo-secure-store`; auto-restore on boot; 401 → login | `src/api/index.js`, `src/context/AppContext.js` | IMPLEMENTED BUT UNVERIFIED on device (bundle compiles; SecureStore untestable here) |
+| 401 anywhere in API layer → app resets to login stack | `api/index.js` + `setUnauthorizedHandler` + `AppContext.resetSession` | IMPLEMENTED BUT UNVERIFIED |
+| Real file picking (text: .txt/.md; audio: wav/mp3/m4a/ogg/webm) via expo-document-picker | `src/screens/AddMemoryScreens.jsx` | IMPLEMENTED BUT UNVERIFIED on device |
+| In-app recording via **expo-audio** (SDK 58-correct; expo-av is deprecated/removed) | `AddMemoryScreens.jsx:RecordingPanel` | IMPLEMENTED BUT UNVERIFIED on device |
+| Upload → poll real job statuses (queued/transcribing/extracting/ready/failed) with error message and 413/415-specific titles | `AddMemoryScreens.jsx:ProcessingScreen` | IMPLEMENTED BUT UNVERIFIED on device |
+| Memory review: approve/reject each; approved→Mem0 (backend), rejected discarded via `discard_rest` | `AddMemoryScreens.jsx:MemoryReviewScreen` | IMPLEMENTED AND VERIFIED (backend side verified; UI not run) |
+| Voice consent screen (placeholder copy constant in `src/constants/voiceConsent.js`) + `POST /personas/{id}/voice` | `src/screens/VoiceConsentScreen.jsx` | IMPLEMENTED BUT UNVERIFIED on device |
+| Chat: text replies instant; if voice enabled, per-message voice bubble polls audio endpoint → play button; processing/failed/unavailable handled without blocking text | `src/screens/PersonaChatScreen.jsx` | IMPLEMENTED BUT UNVERIFIED on device |
+| Config: `EXPO_PUBLIC_API_URL` env (no hardcoded IPs); request/401/error handling centralized | `src/api/index.js` | IMPLEMENTED AND VERIFIED (compile) |
+
+**Packages added (SDK-58 matched via `npx expo install`):** `expo-audio ~58.0.12`, `expo-document-picker ~58.0.5`, `expo-secure-store ~58.0.3`. `app.json` gained the `expo-audio` and `expo-secure-store` config plugins.
+
+**Explicitly not done / removed:** the hard-coded auto-login with `test123` is gone; guest fallback is gone (app now opens to Login when no session). Video ingestion tile removed (backend rejects mp4, 415). `frontend/src/screens/index.js` is dead/stale (references non-existent screens; unused — nothing imports it) and was left untouched.
+
+**Testing vs manual:** `npx expo export --platform android` bundles cleanly (915 modules) — all imports/JSX are valid. **Nothing was run on a device or emulator.** Manual test checklist: install APK → login → record voice → upload .txt → poll to ready → review/approve → confirm in persona memory → enable voice (consent screen + Consent settings toggle) → chat with voice=true → play button appears → 401 path after token expiry → 413/415 messages on oversized/unsupported files.
+
+**Backend gaps found (not patched, per scope):**
+1. **No `GET /users/{id}/consent`** — app cannot read current consent prefs; the voice screen directs users to Consent settings rather than knowing whether user-level voice consent is on.
+2. **Message voice metadata is not persisted server-side** — after a chat reload, voice replies lose their play button (backend returns no audio URL/status on `listMessages`). Audio is stored at `audio/{message_id}.wav`; a `GET /messages/{id}`-level attachment or a media field on message payloads would fix it.
+3. **No refresh tokens** — 60-minute access token ⇒ frequent re-login; a refresh endpoint would be needed for sane mobile UX.
+4. **No `/users/me`** — session restore stores the user profile in SecureStore; profile edits elsewhere would leave it stale.
+5. **`ChatRequest.text` has no max length.**
+6. **Audio poll endpoint doubles as file download** — no lightweight HEAD/status endpoint; the frontend must fetch the file to check status (small files; harmless).
+7. `options.discard_rest` semantics only discard pending candidates of uploads touched by that approval — semantics worth documenting server-side.
+
+**Not claimed:** any on-device behavior. Everything is compile-verified and code-reviewed only.
+
+---
+
+## 23. Security Status (2026-11-19)
 
 Scope: authN/authZ, ownership, data-leak hygiene, repo hygiene. LLM/RAG/upload-ETL/voice code logic unchanged.
 
