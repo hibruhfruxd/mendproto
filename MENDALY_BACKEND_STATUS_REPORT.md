@@ -1,0 +1,541 @@
+# Mendaly AI — Backend Technical Status Report
+
+**Audit date:** 2026-11-19
+**Auditor role:** Senior Backend Architect / AI/ML Engineer / Database Architect / Code Auditor
+**Scope:** Full repository at `D:\mendaly` (backend, frontend, `ml/`)
+**Mode:** AUDIT-ONLY — no project files were modified, nothing was installed, no migrations were run.
+
+Status labels used throughout:
+`IMPLEMENTED AND VERIFIED` · `IMPLEMENTED BUT UNVERIFIED` · `PARTIALLY IMPLEMENTED` · `NOT IMPLEMENTED` · `BLOCKED`
+
+---
+
+## 1. Executive Summary
+
+Mendaly is a very early-stage, single-developer prototype: an Expo/React Native mobile app ("Mendly") backed by a small FastAPI + SQLAlchemy + SQLite service. One git commit exists and it tracks only `README.md` — **none of the application code is committed to git** (`git status` shows `backend/`, `frontend/`, `ml/` as untracked; there is no `.gitignore`).
+
+What actually exists and works:
+
+- A FastAPI backend that **starts and serves requests** (verified in a throwaway copy of the project, not the original files): health check, signup/login, persona CRUD-ish endpoints, memory approval/revocation, message listing, a chat endpoint that falls back to a hard-coded rule-based reply (Ollama is not installed/reachable), file upload with SHA-256 hashing, and a **simulated** upload "pipeline" driven by wall-clock time rather than any ETL work.
+- A clean relational schema (users, personas, consent logs, synthesized profiles, uploads, memories, sessions, messages) that supports multiple personas per user.
+- A React Native/Expo frontend that talks to the backend over HTTP; it auto-logs-in with a hard-coded test account and falls back to a local guest session.
+
+What does **not** exist:
+
+- **No vector database is implemented or configured.** `chromadb` / `pgvector` are installed in the machine's global Python environment but are imported nowhere in the codebase and declared nowhere in `requirements.txt`. Memory retrieval is crude keyword-overlap scoring with a recency fallback.
+- **No embeddings, chunking, similarity search, or RAG context injection** anywhere in the code.
+- **No LLM is actually reachable.** Optional Ollama integration exists in `persona_engine.py` (non-streaming, first-installed-model), but Ollama is not installed on this machine and port 11434 is closed. Every chat reply is the rule-based "offline reply".
+- **No speech-to-text, text-to-speech, voice cloning, or audio processing of any kind.** `ml/` contains only an empty `.gitkeep`.
+- **No authentication tokens/sessions.** `user_id` is passed bare in URL paths; `DEV_AUTH_BYPASS` defaults to `true` and auto-creates an account for *any* email with *any* password. There is no authorization: any client can read/write any user's data by guessing/enumerating IDs.
+- **No memory extraction, importance scoring, consolidation, or editing endpoints.** Memories can only be created via a fake upload placeholder flow or manual approve, and deleted. Uploads generate three literal "Candidate memory #N (placeholder until the ETL pipeline is connected)" rows after 10 elapsed seconds.
+- **No Azure integration whatsoever** (no SDKs imported, no config keys, no credentials).
+- **No tests, no CI, no lint/typecheck config, no migrations** (Alembic is installed but unconfigured; schema is `create_all`).
+- The upload pipeline and "memory approval" flow are UI/API scaffolding for a future ETL, not a functioning ML pipeline.
+
+Bottom line: there is a working **CRUD scaffold** with a coherent domain model, plus a **frontend that is wired to it**. Everything that would make it "AI" — LLM serving, RAG, memory learning, voice, Azure — is either absent or a time-based placeholder. A parallel, unrelated project lives at `D:\source\backend` (pip editable install `source 0.1.0`) and must not be confused with this codebase.
+
+---
+
+## 2. Existing Architecture
+
+| Layer | Technology | Evidence |
+|---|---|---|
+| Mobile frontend | Expo SDK 58 / React Native 0.88.1 / React 19.3.0, JavaScript (not TS) | `frontend/package.json`, `frontend/app.json` |
+| Navigation | @react-navigation bottom-tabs + native-stack | `frontend/package.json`, `frontend/App.jsx`, `frontend/src/screens/index.js` |
+| API client | `fetch` wrapper, no auth headers | `frontend/src/api/index.js:1-88` |
+| Client state | React Context (`AppContext`, `ThemeContext`), AsyncStorage only for theme | `frontend/src/context/AppContext.js`, `frontend/src/context/ThemeContext.js` |
+| Backend | FastAPI 0.140 (installed; declared `>=0.118`) + Uvicorn 0.51 | `backend/app/main.py:10`, `backend/requirements.txt` |
+| ORM / DB | SQLAlchemy 2.0.50 + SQLite file `backend/mendaly.db` (~120 KB) | `backend/app/database.py`, `backend/app/models.py` |
+| JSON mirror store | Whole-DB export/import to `backend/storage/data.json` on startup and after every mutating request | `backend/app/jsonstore.py:37-74`, `backend/app/main.py:20-35` |
+| Auth | PBKDF2-HMAC-SHA256 password hashing (200k iterations), hand-rolled; **no tokens** | `backend/app/security.py` |
+| LLM | Optional Ollama HTTP chat call (non-streaming) with rule-based fallback | `backend/app/persona_engine.py:74-145` |
+| Memory retrieval | Keyword token overlap + recency fallback (not vector) | `backend/app/persona_engine.py:14-41` |
+| Async/workers | None (no Celery/RQ/queues/background tasks) | — |
+| ML folder | Empty (`ml/.gitkeep`) | `ml/` |
+| Migrations | None (Alembic installed globally but unconfigured) | `backend/app/database.py:31-33` |
+| Tests/CI | None | — |
+
+**Data flow today:** Expo app → HTTP (JSON, `EXPO_PUBLIC_API_URL`) → FastAPI routers → SQLAlchemy → SQLite (`mendaly.db`); after each successful mutating call the entire DB is re-serialized to `storage/data.json` (plaintext, includes password hashes). Chat calls go: user text → load persona + profile → keyword-score approved memories → build system prompt → call Ollama (`/api/chat`) if reachable, else rule-based sentence → persist both messages.
+
+**Frontend ↔ backend connection:** Works by HTTP with a hard-coded base URL in `frontend/.env` → `EXPO_PUBLIC_API_URL=http://192.168.29.242:8000` (a LAN IP). No TLS, no auth token; backend CORS is `allow_origins=["*"]` (`backend/app/main.py:12-18`).
+
+---
+
+## 3. Project Directory Structure
+
+(Excludes `node_modules/`, `.git/`, `.expo/`, `dist/`, caches. `frontend/node_modules` is present on disk but excluded.)
+
+```
+D:\mendaly
+├── README.md                      # 3 lines, placeholder
+├── backend/
+│   ├── .env.example               # DATABASE_URL, UPLOAD_DIR, JSON_STORE_PATH, DEV_AUTH_BYPASS=true, OLLAMA_*
+│   ├── requirements.txt           # 5 packages only (see §12)
+│   ├── mendaly.db                 # SQLite, ~120 KB, untracked by git
+│   ├── storage/
+│   │   ├── data.json              # 6 122 bytes; full JSON mirror of DB incl. password_hash (untracked)
+│   │   └── uploads/               # empty except .gitkeep
+│   └── app/
+│       ├── __init__.py
+│       ├── main.py                # FastAPI app, CORS '*', startup init/seed/export, /health, /admin/export, /admin/import
+│       ├── config.py              # env config (incl. DEV_AUTH_BYPASS default "true")
+│       ├── database.py            # engine/session/Base, SQLite PRAGMA foreign_keys=ON
+│       ├── models.py              # 10 tables (see §5)
+│       ├── schemas.py             # Pydantic request models
+│       ├── serializers.py         # persona/memory/message → dict (no secrets)
+│       ├── security.py            # PBKDF2 hash/verify
+│       ├── jsonstore.py           # whole-DB JSON export/import
+│       ├── seed.py                # seeds test@mendaly.dev / test123 + "Ammi" persona on empty DB
+│       ├── persona_engine.py      # prompt build + Ollama call + keyword retrieval + rule-based fallback
+│       └── routers/
+│           ├── __init__.py
+│           ├── auth.py            # POST /auth/signup, /auth/login
+│           ├── users.py           # PUT /users/{id}/consent|privacy, DELETE /users/{id}, POST /users/{id}/export (no-op)
+│           ├── personas.py        # GET/POST /users/{id}/personas, DELETE /personas/{id}
+│           ├── memories.py        # GET /users/{id}/memories, POST .../memories/approve, DELETE /memories/{id}
+│           ├── uploads.py         # POST /personas/{id}/uploads, GET /uploads/{id}/status, POST /uploads/{id}/pause, GET /uploads/{id}/candidates
+│           └── chat.py            # GET /personas/{id}/messages, POST /personas/{id}/chat
+├── frontend/
+│   ├── App.jsx, index.js, app.json, jsconfig.json, package.json, package-lock.json
+│   ├── .env                       # EXPO_PUBLIC_API_URL=http://192.168.29.242:8000
+│   ├── assets/ (logo.jpeg, image.png)
+│   └── src/
+│       ├── api/index.js           # fetch-based client for every backend endpoint
+│       ├── context/AppContext.js  # app state; AUTO-LOGIN with hard-coded test@mendaly.dev/test123 (lines 65-68); guest fallback
+│       ├── context/ThemeContext.js
+│       ├── components/            # AppLogo, Icon, Input, MendlyMark, Screen, ScreenHeader, ThemeSettings, UserAvatar, ui.js, index.js
+│       ├── screens/               # AuthScreens, SplashScreen, HomeScreen, PersonasScreen, PersonaChatScreen,
+│       │                          # PersonaMakerScreens, AddMemoryScreens, MemoriesScreens, ProfileScreens,
+│       │                          # SettingsScreen, ConsentSettingsScreen, index.js
+│       ├── theme/ (index.js, palette.js, responsive.js)
+│       └── utils.js
+└── ml/                            # .gitkeep only — no models, no code
+```
+
+No tests exist anywhere (`test_*.py`, `*.test.*`: zero matches). No CI config. No `.gitignore`. Git history: one commit (`fea5ce2 first commit`) containing only `README.md`.
+
+---
+
+## 4. Backend Implementation Status
+
+**Framework:** FastAPI — `backend/app/main.py:10`. **It starts** (verified, see §13).
+
+### Endpoint inventory and status
+
+| Method & path | File:line | Status | Notes |
+|---|---|---|---|
+| GET /health | main.py:45 | IMPLEMENTED AND VERIFIED | `{"status":"ok"}` |
+| GET /admin/export | main.py:50 | PARTIALLY IMPLEMENTED | Triggers full JSON export; unauthenticated admin endpoint |
+| POST /admin/import | main.py:56 | PARTIALLY IMPLEMENTED | **Destructive** import: deletes and re-inserts every row from `data.json`; unauthenticated |
+| POST /auth/signup | routers/auth.py:13 | IMPLEMENTED AND VERIFIED | No email validation beyond length; sets `ethics_policy_accepted=True` unconditionally |
+| POST /auth/login | routers/auth.py:29 | IMPLEMENTED AND VERIFIED (dev mode) | With default `DEV_AUTH_BYPASS=true`, **any password is accepted and unknown emails are auto-provisioned** (lines 33-44). Real password check only runs when bypass is off |
+| PUT /users/{id}/consent | routers/users.py:19 | IMPLEMENTED AND VERIFIED | Upserts consent row |
+| PUT /users/{id}/privacy | routers/users.py:34 | PARTIALLY IMPLEMENTED | Signature is `payload: dict[str, Any]` — **arbitrary, unvalidated JSON** merged into the stored settings blob; the `PrivacyPrefs` schema (`schemas.py:62`) is defined but never used |
+| DELETE /users/{id} | routers/users.py:47 | IMPLEMENTED AND VERIFIED | Deletes consent/privacy rows then personas then user; relies on ORM cascades for messages/memories/sessions/uploads |
+| POST /users/{id}/export | routers/users.py:59 | NOT IMPLEMENTED | Returns `True`; does not export anything |
+| GET /users/{id}/personas | routers/personas.py:19 | IMPLEMENTED AND VERIFIED | |
+| POST /users/{id}/personas | routers/personas.py:27 | IMPLEMENTED AND VERIFIED | Creates persona + consent log + synthesized profile |
+| DELETE /personas/{id} | routers/personas.py:70 | IMPLEMENTED AND VERIFIED | Hard delete; cascades |
+| GET /users/{id}/memories | routers/memories.py:14 | IMPLEMENTED AND VERIFIED | Only approved memories |
+| POST /personas/{id}/memories/approve | routers/memories.py:28 | IMPLEMENTED BUT UNVERIFIED | Creates/approves memories; `hideDates` regex scrub is the only "privacy" transform; no edit endpoint for existing memory text |
+| DELETE /memories/{id} | routers/memories.py:75 | IMPLEMENTED AND VERIFIED | Hard delete (the only "correction/deletion" mechanism) |
+| POST /personas/{id}/uploads | routers/uploads.py:54 | IMPLEMENTED AND VERIFIED | Stores file to `UPLOAD_DIR` with sha256; no size/type/virus validation |
+| GET /uploads/{id}/status | routers/uploads.py:98 | PARTIALLY IMPLEMENTED | **Fake pipeline**: stage derived from elapsed seconds since `created_at` (2 s→queued, 4 s→extracting, 6 s→enhancing, 8 s→embedding, 10 s→ready_for_training), `uploads.py:15-34` |
+| POST /uploads/{id}/pause | routers/uploads.py:114 | IMPLEMENTED AND VERIFIED | Sets `paused=True`; does not resume |
+| GET /uploads/{id}/candidates | routers/uploads.py:125 | PARTIALLY IMPLEMENTED | After 10 s, inserts 3 literal placeholder rows (`"Candidate memory #N from {file} (placeholder until the ETL pipeline is connected)"`, `uploads.py:37-51`) |
+| GET /personas/{id}/messages | routers/chat.py:29 | IMPLEMENTED AND VERIFIED | No persona↔user ownership check |
+| POST /personas/{id}/chat | routers/chat.py:43 | IMPLEMENTED AND VERIFIED (fallback path) | Calls `generate_reply` → keyword retrieval + Ollama or rule-based fallback. Reply is synchronous; no streaming |
+
+### Cross-cutting gaps
+
+- **Request validation:** exists via Pydantic for signup/login/persona/memory/chat routes; absent for `/users/{id}/privacy` (raw dict) and loose for `MemoryItem` (all-optional fields).
+- **Error handling:** routers raise `HTTPException` 404/409/401; no global exception handler; the JSON-store middleware swallows all export errors (`main.py:31-34`); `generate_reply` catches *all* exceptions and silently returns a canned line (`persona_engine.py:144-145`) — LLM failures are indistinguishable from success.
+- **Authentication:** NOT implemented on any route (no token/session/cookie checks). `DEV_AUTH_BYPASS` default `true` (`config.py:11`, `.env.example:4`).
+- **User-specific data isolation:** does NOT exist. All queries filter by path-parameter IDs only (e.g. `chat.py:31`, `memories.py:19-24`); any caller can read/modify/delete any user's personas, messages, memories by ID.
+- **Async processing:** NOT implemented (no background tasks, no worker, no queue). The upload pipeline is a wall-clock illusion.
+- **Streaming:** NOT implemented (`stream: False` hard-coded, `persona_engine.py:138`).
+- **Pagination:** none (messages/memories loaded fully).
+- **Separation of concerns:** reasonable (routers/models/schemas/serializers/engine). Single global `SessionLocal` pattern is fine.
+- The legacy persona replies stored in `mendaly.db` contain the string *"The ML persona engine is not connected yet — this is a placeholder reply."* and *"(offline reply)"* — direct evidence the LLM path was never live.
+
+---
+
+## 5. Database and Storage Status
+
+**Technology:** SQLite via SQLAlchemy 2.0 (`database.py`), file `backend/mendaly.db`. FK enforcement enabled via `PRAGMA foreign_keys=ON` (`database.py:9-14`). No server DB, no connection pooling beyond defaults.
+
+**Schema / tables / relationships** (`models.py`):
+
+| Table | Key columns | Relationships |
+|---|---|---|
+| `users` | `user_id` PK (`usr_…`), unique `email`, `full_name`, `password_hash`, `ethics_policy_accepted`, `created_at` | 1—N personas |
+| `user_consent_settings` | `user_id` PK/FK→users, `store_memories`, `voice`, `persona_sharing`, `improve` | 1—1 |
+| `user_privacy_settings` | `user_id` PK/FK→users, `settings` JSON | 1—1 |
+| `personas` | `persona_id` PK (`per_…`), FK `user_id`, `display_name`, `relationship_label`, `avatar_initial`, `is_voice_enabled`, `consent_verified`, `last_talked_at` | N—1 user; 1—N memories/messages/sessions/uploads/consent logs; 1—1 profile |
+| `persona_consent_logs` | `log_id` PK, FKs `persona_id`, `user_id`, `owns_data_rights`, `acknowledges_ai_not_real_person` | audit trail |
+| `persona_synthesized_profiles` | `persona_id` PK/FK, `core_system_prompt`, `speaking_style_summary`, JSON `emotional_traits`/`language_mix`/`avoid_topics`, `tone`, `formality`, `humour`, `memory_depth`, `time_limit_min` | 1—1 persona |
+| `raw_memory_uploads` | `upload_id` PK, FKs `persona_id`, `user_id`, `source_type`, `original_filename`, `raw_s3_uri` (actually a **local fs path**), `file_sha256_hash`, `status`, `paused`, `error_message` | the upload queue rows |
+| `enhanced_text_memories` | `memory_id` PK, FKs `persona_id`, nullable `upload_id` (ON DELETE SET NULL), `source_type`, `context_prompt`, `persona_response`, `approved_for_llm_training`, `original_timestamp`, `approved_at` | "memories" |
+| `mendly_sessions` | `session_id` PK, FKs `persona_id`, `user_id` | chat sessions |
+| `mendly_messages` | `message_id` PK, FKs `persona_id`, `session_id` (CASCADE), `sender` ('user'/'persona_ai'), `message_text`, `created_at` | chat log |
+
+**Multi-user:** Yes at schema level (`personas.user_id`, per-user consent/privacy). **Multi-persona per user:** Yes (1—N). **Isolation enforcement:** No — no ownership checks in any route.
+
+**Conversation storage:** `mendly_messages` (full text) + `mendly_sessions`. **Memory storage:** `enhanced_text_memories`. **Audio/media metadata:** `raw_memory_uploads` (filename, hash, fake `raw_s3_uri`); binary files under `backend/storage/uploads/`. **Vector store:** none. **Memory importance/decay/consolidation:** none.
+
+**Migrations:** NONE. Schema is created by `Base.metadata.create_all` at import time (`database.py:30-33`). Alembic installed globally but zero migration scripts; any schema change on an existing DB silently does nothing.
+
+**Persistence / backup:** The `jsonstore.py` mechanism exports the whole DB to `storage/data.json` on startup and after every successful mutating HTTP request (`main.py:27-35`), and on startup **deletes all rows and re-inserts from `data.json` if present** (`main.py:21`, `jsonstore.py:50-74`). Consequences:
+
+- `data.json` is a plaintext copy of the DB including `password_hash` — readable by anyone with file access; it is currently present on disk (6 122 bytes, verified) and contains the seed user's pbkdf2 hash.
+- The import-on-start is destructive and last-writer-wins against whatever is in `data.json`; a stale/corrupt `data.json` silently overwrites the SQLite state at boot.
+- O(N) rewrite of the entire DB per mutating request — fine at seed scale, untenable in production.
+- Export errors are swallowed (`main.py:33-34`), so drift between DB and JSON goes unnoticed.
+- `/admin/export` and `/admin/import` are unauthenticated remote triggers of the same.
+
+**Duplicate/unused implementations:**
+
+- `schemas.PrivacyPrefs` defined but unused (`users.py` takes raw dict).
+- `Persona.uploads`, `Persona.sessions`, `Persona.consent_logs` relationships use `cascade="all, delete-orphan"` without `back_populates` (works, but inconsistent with the rest).
+- Global pip environment contains a full **unused** AI stack (see §12) — code never imports it.
+- `ml/` is empty; the "ML persona engine" referenced in stored seed messages does not exist.
+- `mendaly.db` and `storage/data.json` are both present and can disagree (currently consistent because both come from the same seed, but there is no integrity guarantee).
+- An unrelated editable-install project `source 0.1.0` (`D:\source\backend`) is registered in the same global Python environment — dependency confusion risk, not part of this repo.
+
+---
+
+## 6. Vector Database and RAG Status
+
+**None of the RAG components exist in code.** Verdict per component:
+
+| Component | Status | Location / details | Missing |
+|---|---|---|---|
+| Vector DB (Chroma/pgvector/Azure AI Search) | **NOT IMPLEMENTED** | No imports anywhere; `requirements.txt` has no vector dependency. `chromadb 1.5.9` and `pgvector 0.5.0` happen to be installed in the machine's *global* pip env but are never imported (grep: zero hits outside unrelated `persona_engine.py` text matches) | Choice, client, collection/table, lifecycle |
+| Embedding model | **NOT IMPLEMENTED** | `sentence-transformers 5.6.1` installed globally, unused | Model selection, loading, embedding function |
+| Text chunking | **NOT IMPLEMENTED** | — | Chunker (size/overlap), document parsing (PDF/docx/audio) |
+| Embedding generation | **NOT IMPLEMENTED** | — | Batch embed job on upload |
+| Vector insertion | **NOT IMPLEMENTED** | Upload "pipeline" fakes an `embedding` stage via elapsed seconds (`uploads.py:20`) | Real insert with metadata |
+| Similarity search | **NOT IMPLEMENTED** | `persona_engine.py:18-41` does keyword-token overlap scoring with recency fallback | Cosine/ANN search, top-k by similarity |
+| Metadata filtering | **NOT IMPLEMENTED** (only `persona_id` + `approved_for_llm_training` SQL filter) | `persona_engine.py:21-27` | Filters by source_type, date, consent |
+| Retrieval-augmented generation | **PARTIALLY IMPLEMENTED** (shape only) | Memories are retrieved and injected into the prompt (`persona_engine.py:43-71`, esp. lines 64-69) — but retrieval is lexical, recall is poor, no re-ranking | Real retrieval pipeline |
+| Context injection into LLM prompts | IMPLEMENTED BUT UNVERIFIED | `build_system_prompt` appends up to 4 memories, bodies truncated to 300 chars | Token budgeting, dedup |
+| Memory extraction (from chats/uploads) | **NOT IMPLEMENTED** | `ensure_placeholder_candidates` inserts fake rows (`uploads.py:37-51`) | LLM/NLP extraction pipeline |
+| Memory updating / deletion | Deletion only (`DELETE /memories/{id}`) | No update/edit endpoint; no merge/consolidation | Edit, merge, decay |
+| User/persona isolation in retrieval | PARTIALLY IMPLEMENTED (SQL filter by `persona_id`) | `persona_engine.py:22-25` | Authz layer; vector metadata filtering once a store exists |
+| Tested | **NO tests exist anywhere** | — | — |
+
+**Explicit statement:** The project does **not** have RAG. Installing chromadb/pgvector in the global environment was never wired into this codebase. What exists is prompt stuffing of up to 4 approved memories selected by keyword overlap, which is a reasonable seed of the pattern but not retrieval.
+
+---
+
+## 7. LLM Integration Status
+
+| Aspect | Finding |
+|---|---|
+| Provider | **Ollama (local, optional)** via raw `urllib.request` — no SDK; `persona_engine.py:74-91` |
+| Model name/version | Configurable via `OLLAMA_MODEL`; **empty default** → "first installed model" (`/api/tags`). No model is installed on this machine; the exact model used in any environment is not pinned or discoverable |
+| API endpoint | `OLLAMA_BASE_URL` default `http://127.0.0.1:11434` (`config.py:13`); `POST /api/chat` |
+| Deployment | Local only (no cloud LLM, no Azure OpenAI) |
+| Prompt templates | `build_system_prompt` (`persona_engine.py:43-71`): persona name/relationship, AI-disclosure instruction, profile fields (core prompt, speaking style, tone/formality/humour/memory depth, emotional traits, language mix, avoid-topics), 4-sentence style cap, retrieved-memory block, "don't invent facts" guard. Decent hand-written template; single fixed template; no versioning |
+| Conversation history | Last 8 messages (`order_by created_at desc limit 8`), reversed, mapped sender→role (`persona_engine.py:117-129`). No session scoping (loads across all sessions of the persona), **no context-window budgeting, no summarization/compaction** |
+| Streaming | **NOT supported** (`"stream": False`, line 138); HTTP path returns complete reply |
+| Temperature | 0.8 (`options`) |
+| Error/fallback handling | `try/except Exception` around model pick + call → rule-based canned reply (`_rule_based_reply`, lines 94-103, 131-145). Silent; logs nothing; user cannot tell an LLM answered vs. a canned string |
+| Remote calls | Blocking `urllib` call inside a sync FastAPI endpoint — ties up the worker for the whole generation; 90 s default timeout (`OLLAMA_TIMEOUT`) |
+| Persona memory use | Yes: approved memories for the persona are injected into the system prompt (see §6) |
+| Ollama reachability today | **BLOCKED** — port 11434 closed; `ollama` binary not on PATH; `pip list` shows no `ollama` package |
+| Verified working | Chat endpoint returns the fallback reply (verified in temp copy, §13). LLM path itself has **never been shown to work**; stored DB messages contain "(offline reply)" markers |
+
+**Status label: PARTIALLY IMPLEMENTED / BLOCKED in this environment.** Code path exists and is coherent; no model is installed or reachable, so nothing generated by an LLM has ever been served by this deployment.
+
+---
+
+## 8. Voice and Audio Status
+
+| Capability | Status | Evidence |
+|---|---|---|
+| Audio upload via API | PARTIALLY IMPLEMENTED | Generic file upload accepts any bytes incl. audio (`uploads.py:54-95`) — no MIME/extension validation, no audio decoding |
+| Audio storage | PARTIALLY IMPLEMENTED | Files written to `backend/storage/uploads/` with `{upload_id}_{name}`; hash recorded |
+| Speech-to-text (Whisper etc.) | **NOT IMPLEMENTED** | No import of whisper/openai-whisper/faster-whisper/transformers ASR anywhere; `UPLOAD_DIR` empty |
+| Transcription model loading | **NOT IMPLEMENTED** | `ml/` is empty; no model files anywhere in repo |
+| Voice cloning | **NOT IMPLEMENTED** | Nothing |
+| Text-to-speech / voice synthesis | **NOT IMPLEMENTED** | Nothing; `is_voice_enabled` flag exists on personas (`models.py:56`) but no engine consumes it |
+| Voice reference management | **NOT IMPLEMENTED** | No reference-audio table/store |
+| Audio streaming / playback | **NOT IMPLEMENTED** | Frontend has no audio recording/playback code (only labels: "Voice recording", "Two-way audio" in `AddMemoryScreens.jsx:11-12`, `utils.js`, `MemoriesScreens.jsx` filter) |
+| Voice↔persona association | Schema-only (`Persona.is_voice_enabled`, consent setting `voice`) | `models.py:56`, `schemas.ConsentPrefs.voice` |
+| Dependencies declared | **0** voice/audio deps in `requirements.txt` | `sounddevice 0.5.6` is installed globally but unused |
+
+Seed data contains a *text description of* a voice note ("A recording of her singing a ghazal…") — content, not audio.
+
+**Status label: NOT IMPLEMENTED (scaffolding only: an upload box and two boolean flags).**
+
+---
+
+## 9. Adaptive Memory and Personality System Status
+
+| Requirement | Status | Evidence / notes |
+|---|---|---|
+| Extract facts from conversations | **NOT IMPLEMENTED** | Chat messages are stored verbatim only |
+| Recognize people/relationships | **NOT IMPLEMENTED** | Persona has a single free-text `relationship_label`; no entity graph |
+| Extract events/experiences | **NOT IMPLEMENTED** | Only via manual approval of upload "candidates" (which are fake placeholders) |
+| Identify communication patterns | **NOT IMPLEMENTED** | `speaking_style_summary` is a hand-set string (e.g. seeded "tone=Warm; formality=medium; humour=gentle"); never derived from data |
+| Maintain user profiles | **NOT IMPLEMENTED** | User = name+email+password only; no profile enrichment |
+| Update persona profiles | PARTIALLY IMPLEMENTED | Profile row created at persona creation from the wizard draft (`personas.py:53-63`); **no** learning or update endpoint afterwards |
+| Learn vocabulary/language preferences | **NOT IMPLEMENTED** | `language_mix` is set manually at creation; never inferred |
+| Memory importance scoring | **NOT IMPLEMENTED** | No score column on `enhanced_text_memories` |
+| Memory consolidation/dedup/decay | **NOT IMPLEMENTED** | — |
+| User-controlled memory correction | **NOT IMPLEMENTED** (no edit) | Only delete (`memories.py:75`) and approve |
+| User-controlled memory deletion | **IMPLEMENTED AND VERIFIED** | `DELETE /memories/{id}`; also cascades on persona/user delete |
+| Approval gating before LLM use | **IMPLEMENTED AND VERIFIED** | `approved_for_llm_training` flag; retrieval filters on it (`persona_engine.py:24`) |
+| Consent logging for persona creation | **IMPLEMENTED AND VERIFIED** | `persona_consent_logs` |
+| "Learning" via neural nets | Explicitly not required; fine — but **no consolidation substitute exists either** | — |
+
+What exists is a **consent-gated memory store** with prompt injection. What is missing is everything that makes it "adaptive": extraction, scoring, consolidation, editing, decay.
+
+---
+
+## 10. Azure Integration Readiness
+
+| Azure service | Status | Evidence |
+|---|---|---|
+| Azure Blob Storage | **NOT IMPLEMENTED** | No `azure-*` packages installed; `raw_s3_uri` column name suggests S3-style origins but holds a local path; no client |
+| Azure Database for PostgreSQL | **NOT IMPLEMENTED / NOT CONFIGURED** | `DATABASE_URL` only ever points at SQLite; `psycopg2-binary`/`psycopg`/`asyncpg` are installed globally but unused by this codebase; no Postgres-specific config (the `sqlite`-only pragma guard would silently pass, but nothing else targets Postgres) |
+| pgvector | **NOT IMPLEMENTED** | Installed globally, never imported; no Vector column in models |
+| Azure AI Search | **NOT IMPLEMENTED** | No SDK, no config |
+| Azure OpenAI / other Azure LLM | **NOT IMPLEMENTED** | Ollama only |
+| Azure Key Vault | **NOT IMPLEMENTED** | Secrets via env vars/`.env` only |
+| Azure auth (Entra ID / managed identity) | **NOT IMPLEMENTED** | No token validation anywhere |
+| Any `azure` substring in code | **Zero hits** | grep over backend+ml+frontend |
+| CI/CD to Azure | **NOT IMPLEMENTED** | No pipelines |
+
+"Configured but unused": effectively nothing Azure is even configured. The only cloud-adjacent hints are the `raw_s3_uri` column name and `UPLOAD_DIR` naming, both local-disk realities.
+
+**Readiness verdict: 0 of 7 integration classes exist.** The architecture (SQLAlchemy URL, env-config, provider-agnostic LLM call) is *portable* to Azure with moderate effort — nothing Azure-specific is embedded, but nothing exists either.
+
+---
+
+## 11. Security and Privacy Assessment
+
+| Area | Finding | Severity |
+|---|---|---|
+| Authentication | None on any endpoint. `DEV_AUTH_BYPASS=true` default → login accepts any password and auto-creates unknown emails (`auth.py:33-44`; `config.py:11`; `.env.example:4`) | **Critical** |
+| Password hashing | PBKDF2-HMAC-SHA256, 200k iterations, per-user salt — algorithmically fine (`security.py`) | OK |
+| Authorization / IDOR | Every route trusts path-parameter `user_id`/`persona_id`; zero ownership checks → full horizontal data access. Delete persona/user/memories unauthenticated | **Critical** |
+| Session/tokens/JWT | None — no bearer tokens, cookies, or session store; frontend stores nothing (AppContext only) | **Critical** |
+| API keys / secrets in repo | `frontend/.env` contains LAN IP (untracked, but on disk). `storage/data.json` contains pbkdf2 hash of seed creds (`test@mendaly.dev` / `test123`). `backend/.env.example` documents `DEV_AUTH_BYPASS=true`. Hard-coded auto-login with `test123` in `AppContext.js:65-68` | **High** |
+| Seed credentials | `test@mendaly.dev`/`test123` seeded on every empty DB (`seed.py:19-20`); documented in README? no — but present in source | High |
+| CORS | `allow_origins=["*"]`, no credentials — wide open (`main.py:12-18`) | High |
+| Upload handling | No size limit, no content-type/extension allow-list, no AV scan; filename sanitized via `Path(...).name` (good) but any file type accepted; sha256 recorded but never verified on read | High |
+| Privacy endpoint | Accepts arbitrary JSON keys (`users.py:34-44`, `payload: dict[str, Any]`) — no schema | Medium |
+| PII in logs | No logging framework at all; no request logging; personal data (messages, memories) would only appear in traces via exceptions — print not used, good | Low/OK |
+| Data at rest encryption | None — SQLite file and `data.json` plaintext incl. `password_hash` and message bodies | High |
+| Data in transit | No TLS in backend; app→API over plain HTTP to a LAN IP | High |
+| Data deletion | User delete cascades personas→(messages, memories, sessions, uploads, profile, consent logs) (`users.py:47-56`) — reasonably thorough; upload **files on disk are NOT deleted** (DB rows cascade, `backend/storage/uploads/` files are orphaned) | Medium |
+| Password change/reset | Not implemented | Medium |
+| Rate limiting | None | Medium |
+| Admin endpoints | `/admin/export`, `/admin/import` unauthenticated and destructive | High |
+| Git hygiene | No `.gitignore`; `mendaly.db`, `data.json` (hash), `.env` untracked but one `git add -A` from being committed | High |
+| `ethics_policy_accepted=True` forced | Signup sets it unconditionally (`auth.py:22`) — consent fiction | Medium |
+| Error handling | Bare `except Exception` in LLM path and JSON export hide failures; no user-facing error model | Low |
+
+Security posture is appropriate for a local single-user prototype and completely inappropriate for multi-user/cloud deployment. **No personal data should be entrusted to this build as-is.**
+
+---
+
+## 12. Dependencies
+
+### Declared (backend `requirements.txt`) vs installed/used
+
+| Package | Declared | Installed (global env) | Used by code |
+|---|---|---|---|
+| fastapi | >=0.118 | 0.140.0 | yes |
+| uvicorn[standard] | >=0.34 | 0.51.0 | yes (serve) |
+| sqlalchemy | >=2.0.44 | 2.0.50 | yes |
+| pydantic | >=2.12 | 2.13.4 | yes |
+| python-multipart | >=0.0.20 | 0.0.32 | yes (Form/File) |
+
+No version conflicts among declared deps. No backend manifest for AI/ML/voice/Azure (correct given none are used — the point is they're also absent from the roadmap artifacts).
+
+### Installed globally but unused by this project (selected)
+`chromadb 1.5.9`, `pgvector 0.5.0`, `sentence-transformers 5.6.1`, `torch 2.13.0`, `transformers 5.14.1`, `tokenizers`, `safetensors`, `celery 5.6.3` (+ kombu/amqp/billiard), `redis 6.4.0`, `alembic 1.18.4`, `asyncpg 0.31.0`, `psycopg2-binary 2.9.12`, `psycopg 3.3.6`, `supabase 2.32.0` stack (postgrest/realtime/storage3/supabase-auth/functions), `passlib 1.7.4`, `PyJWT`, `python-jose`, `cryptography`, `bcrypt`, `mediapipe 1.0.1`, `opencv(-contrib)-python 5.0.0`, `onnxruntime 1.28.0`, `sounddevice 0.5.6`, `openai`-adjacent HTTP stacks (`httpx 0.28.1`, `requests 2.34.2`), `ipykernel/ipython/jupyter_*`, `matplotlib`, `pandas`, `scikit-learn`, `scipy`, `yfinance`, `praw`, `slowapi`, `limits`, `kubernetes 36.0.3`, `opentelemetry-*`, `pytest 8.4.2`, `ruff`, `mypy`. Also an **editable install `source 0.1.0` at `D:\source\backend`** — a different, unrelated project sharing the same interpreter (dependency-confusion/namespace-collision risk).
+
+Risk: these can mask missing declarations (code might work on this machine and fail on a clean install) and bloat audits. **requirements.txt is the only source of truth and it lists 5 packages — that is accurate, and it is all that's needed to run the scaffold.**
+
+### Frontend `package.json` (declared = installed, `node_modules` present)
+expo ~58.0.23, react-native 0.88.1, react 19.3.0, @react-navigation/{native,bottom-tabs,native-stack}, async-storage 2.2.0 (theme only), react-native-svg, screens, safe-area-context, expo-status-bar. **No test runner, no lint, no TypeScript.** No ML/audio deps.
+
+### Notable missing dependencies for the stated product
+mulation of: an LLM client or Azure OpenAI SDK, embeddings, vector store, STT (whisper), TTS, background worker (celery/arq/rq), proper auth (pyjwt/passlib), migration tool (alembic config), storage (azure-storage-blob), secrets (azure-keyvault), observability.
+
+---
+
+## 13. Testing Results
+
+Method: copied `backend/` to a scratch dir (`%TEMP%\mendaly-audit`, since removed) and ran `python -m uvicorn app.main:app --port 8123` there — **the real `mendaly.db` / `data.json` were never touched**. The copy seeded from the copied `data.json` (import-on-start), so results reflect the shipped seed. Real-file hash/content drift was avoided by design; the temp copy was deleted afterwards.
+
+| Check | Result |
+|---|---|
+| Backend starts (uvicorn, /health 200) | **PASS** |
+| GET /health | `{"status":"ok"}` |
+| POST /auth/login (dev bypass path, test@mendaly.dev/test123) | PASS — 200, `dev_bypass: true` |
+| GET /users/{id}/personas | PASS — returns seeded "Ammi" persona |
+| GET /users/{id}/memories | PASS — 3 seeded memories |
+| GET /personas/{id}/messages | PASS — 7 seeded messages |
+| POST /personas/{id}/chat | PASS — returns rule-based "(offline reply)" text (Ollama unreachable) |
+| POST /personas/{id}/uploads (multipart via curl.exe) | PASS — upload_id issued, file stored |
+| GET /uploads/{id}/status | PASS — `{"status":"uploaded"}` (fake pipeline unchanged until 2 s elapse) |
+| POST /uploads/{id}/pause | PASS — `true` |
+| GET /uploads/{id}/candidates | PASS — `[]` (placeholders only materialize after 10 s) |
+| GET /users/<nonexistent>/personas | PASS — 404 |
+| Ollama connectivity (127.0.0.1:11434) | **FAIL** — actively refused; no model available |
+| LLM-generated reply e2e | **NOT VERIFIED** — fallback path only |
+| RAG retrieval e2e | **NOT VERIFIED / NOT IMPLEMENTED** |
+| Audio processing e2e | **NOT IMPLEMENTED** |
+| Frontend↔backend HTTP e2e | Code-level wiring verified (all 25 client calls map to existing routes); CORS `*` means it works; not executed in a simulator by this audit |
+| Unit/integration/e2e test suites | **DO NOT EXIST** (0 files) |
+| Database connectivity | PASS via SQLite (implicit in startup seed/export round-trip) |
+
+**Startup caveat:** boot performs a destructive import-then-reexport of `data.json` and re-seeds if empty; any mutating request re-serializes the whole DB. Test runs on the real files would have rewritten them; hence the scratch-copy approach.
+
+---
+
+## 14. Critical Missing Components
+
+1. **Authentication & authorization** — tokens, ownership checks, and the removal of `DEV_AUTH_BYPASS` defaults.
+2. **A running LLM** — Ollama with a pinned model, or Azure OpenAI; plus streaming responses and context-budget management.
+3. **Vector retrieval** — embeddings, pgvector/Chroma, similarity search with persona/user metadata filtering; replace keyword scoring.
+4. **Real upload ETL** — parsing (text/PDF/audio), Whisper transcription, chunking, LLM fact-extraction, candidate generation; replace the elapsed-seconds fake pipeline and the three placeholder strings.
+5. **Memory system mechanics** — importance scoring, consolidation/dedup, editing, decay/forgetting, provenance.
+6. **Voice pipeline** — STT, TTS, voice cloning/reference management; persona↔voice binding; audio playback in app.
+7. **Async processing** — background worker for upload/extraction/embedding jobs (Celery/RQ/Arq) with status polling backed by DB rows.
+8. **Azure foundation** — Postgres+pgvector, Blob Storage, Key Vault, Entra ID if multi-user, CI/CD.
+9. **Migrations** — Alembic configured; `create_all` must go.
+10. **Tests & CI** — zero coverage today.
+11. **Secrets hygiene** — purge committed-capable artifacts (`mendaly.db`, `data.json` with hash, `frontend/.env`), add `.gitignore`, rotate seed creds.
+12. **Data-deletion completeness** — upload binaries orphaned on user/persona delete (`uploads/` files not removed).
+13. **Export endpoint** — `/users/{id}/export` returns `True` and exports nothing (privacy law relevance).
+
+---
+
+## 15. Technical Debt and Existing Bugs
+
+1. **Destructive JSON import on boot** (`jsonstore.import_store`, called at `main.py:21`): wipes and reloads all tables from `storage/data.json` on every start — any DB-only writes since the last export are lost; concurrent `data.json` is a single corrupt file away from data loss.
+2. **Whole-DB JSON dump per mutating request** (`main.py:27-35`): O(DB size) synchronous rewrite; export errors silently swallowed; no file locking → interleaved writes possible; `/admin/import` can be triggered by anyone at any time.
+3. **`data.json` contains the password hash** — and it's the same file the importer trusts at boot.
+4. **Fake upload pipeline** (`uploads.py:15-34, 37-51`): users are shown "extracting/enhancing/embedding" stages that never happen; candidates are canned strings; `ready_for_training` fires 10 s after upload regardless of file contents.
+5. **Silent LLM failure** — `except Exception: return _rule_based_reply(...)` (`persona_engine.py:131-145`): no logging, no metric, no user signal; impossible to distinguish "LLM down" from "LLM answered".
+6. **Seed messages in DB lie**: stored persona replies say "(The ML persona engine is not connected yet — this is a placeholder reply.)" — user-visible if history is viewed.
+7. **Auto-login with hard-coded credentials** in the shipped app (`AppContext.js:65-68`); falls back to a fake local `guest` user with id `'guest'` that the backend doesn't know — `loadUserData` calls then hit `/users/guest/...` and 404-spam; sign-up bypass also silently auto-provisions accounts on the backend.
+8. **`/users/{id}/privacy` accepts arbitrary JSON** (`users.py:34`) — e.g. `{"__proto__": ...}`-style payloads merge straight into the stored settings blob.
+9. **`hideDates` regex scrub** (`memories.py:36-43`) is the only data minimization and is trivially bypassable/incomplete (no names, phones, addresses).
+10. **No memory edit** — users cannot correct a wrong fact without deleting it (and even delete lacks confirmation of what it is).
+11. **Persona delete not exposed in frontend?** — Actually it is exposed (`api.deletePersona`). OK.
+12. **Upload files orphaned** on user/persona deletion — disk leak of personal audio/letters (`users.py:47-56` never touches `UPLOAD_DIR`).
+13. **`get_or_create_session`** (`chat.py:15-26`) reuses the *latest* session forever; sessions never close/rotate; history pull crosses sessions (loads persona's last 8 messages regardless of session).
+14. **Timezone-naive SQLite datetimes** — serializers patch tzinfo, `current_stage` patches too; consistent workaround, but fragile (two different patches in two files).
+15. **`Message.sender` values** ('user' / 'persona_ai') are magic strings; no enum; frontend `sender === 'user'` checks depend on it.
+16. **No `.gitignore`** — one careless `git add -A` commits the DB + password hash + LAN env config.
+17. **Alembic installed but no migrations**; schema drift will be invisible until production breaks.
+18. **Encoding artifact** — em-dashes render as `�` in Windows console; cosmetic.
+19. **CORS `*` with no auth** — any website can drive the API (CSRF-equivalent for unauthenticated writes).
+20. **Unused `PrivacyPrefs` schema; unused global deps; unrelated `source` editable install** — environment hygiene.
+
+---
+
+## 16. Recommended Backend Architecture
+
+Preserve what works (FastAPI + SQLAlchemy + Expo app + the domain model). Do **not** rewrite. Concretely:
+
+```
+Expo app (keep, add auth token storage via AsyncStorage + auth context rewrite)
+        │  HTTPS + Bearer JWT
+        ▼
+FastAPI (keep) ── routers thin; services layer added for:
+   auth (JWT, refresh, password reset)  ·  personas  ·  memories
+   chat  ·  uploads  ·  voice  ·  admin
+        │
+        ├── PostgreSQL on Azure Database for PostgreSQL + pgvector extension
+        │     (migrate from SQLite via Alembic; keep models as-is; add Vector column
+        │      on a new memory_embeddings table: memory_id, persona_id, user_id, embedding vector, metadata jsonb)
+        ├── Azure Blob Storage (uploads/audio; store blob key in raw_memory_uploads.raw_s3_uri)
+        ├── Azure OpenAI (chat, e.g. gpt-4o-mini) — keep Ollama as local dev provider behind the same interface
+        ├── Azure Key Vault (client secret, DB creds, storage keys)
+        ├── Redis (queue broker) or Azure Storage Queue
+        └── Worker (Celery or Arq): ingest → transcribe (Whisper) → chunk → embed
+             → extract facts (LLM JSON mode) → importance score → store → mark ready
+```
+
+Design decisions (justify each against the existing code):
+
+- **Keep FastAPI + SQLAlchemy**: the layering already exists; async FastAPI + sync SQLAlchemy is acceptable at this scale; move chat LLM call off the request path only if latency demands.
+- **Postgres+pgvector over Chroma**: single datastore, transactional consistency with memories, free HNSW; the `persona_id` metadata filter maps directly to a SQL `WHERE`. Chroma remains a fine alternative but adds a second store to operate. Azure AI Search is the enterprise upgrade path (vector + keyword + semantic) if pgvector retrieval quality proves insufficient.
+- **Azure OpenAI for production, Ollama for dev**: hide behind a `chat_completion()` facade in `persona_engine.py` with `LLM_PROVIDER` env switch; keep the offline rule-based fallback as last-resort with an explicit `is_fallback` flag surfaced to the client.
+- **Celery+Redis** (both already in the global env — but *declare them*) or **Arq/RQ**; tasks: `ingest_upload`, `embed_memories`, `extract_candidates`. Status polled via existing `/uploads/{id}/status` (now backed by real task state, not elapsed seconds).
+- **Auth**: PyJWT bearer access tokens (15 min) + rotating refresh tokens in AsyncStorage; dependency `get_current_user()` injected into every route; ownership checks (`persona.user_id == current_user.id`) enforced centrally; `DEV_AUTH_BYPASS` deleted.
+- **Memory model**: add `importance_score float`, `last_accessed_at`, `access_count`, `superseded_by` to `enhanced_text_memories`; consolidation = periodic Celery beat job merging near-duplicate vectors (cosine > threshold) with provenance preserved; user-facing edit/delete (PATCH/DELETE) added.
+- **Deletion completeness**: user/persona delete also removes blobs (`storage.delete_blob`) and vector rows.
+- **Config**: `pydantic-settings` (already installed globally), no `os.getenv` scattered; secrets from Key Vault in Azure, `.env` locally.
+- **Migrations**: Alembic, baseline revision = current schema.
+- **Testing**: pytest + httpx AsyncClient/TestClient against a throwaway SQLite file; contract tests for frontend↔backend paths; CI (GitHub Actions) run lint+typecheck+tests. Optional: Playwright/maestro e2e on the Expo app.
+- **Observability**: structured logging (no message bodies — log IDs only), OpenTelemetry to Azure Monitor.
+
+---
+
+## 17. Prioritized Implementation Roadmap
+
+**Phase 0 — Stop the bleeding (repo hygiene, no behavior change).** Add `.gitignore`; remove `mendaly.db`, `storage/data.json` (contains hash), `frontend/.env` from future commits (they are untracked — simply never add them; purge if ever committed); rotate seed creds; declare empty dev creds in `.env.example`; delete `/admin/*` or gate behind an admin claim; make `DEV_AUTH_BYPASS` default **false**. *Preserves all working code.*
+
+**Phase 1 — Real auth & authorization.** JWT access/refresh, `get_current_user` dependency, ownership checks on all routers, remove auto-provision, add password change/reset, remove hard-coded frontend test creds (use a first-run setup screen), proper sign-up ethics consent (explicit checkbox, no forced `True`).
+
+**Phase 2 — Datastore & migrations.** Alembic baseline; introduce `pgvector` via Docker locally (`ankane/pgvector`), `memory_embeddings` table; storage interface `BlobStore` with local-disk implementation for dev; deletion completeness for uploads.
+
+**Phase 3 — RAG & LLM.** Embedding model (`sentence-transformers` all-MiniLM-L6-v2 locally or `text-embedding-3-small` on Azure OpenAI); chunking; real candidate extraction via LLM JSON mode; replace keyword retrieval in `retrieve_memories` with vector top-k + persona filter; keep lexical as fallback; streaming via SSE/WebSocket; prompt budget by tokens; `LLM_PROVIDER` switch; Azure OpenAI when subscription exists.
+
+**Phase 4 — Real ingest ETL + async.** Celery/Arq worker; pipeline: store blob → sha256 → status=queued → parse (txt/pdf via pymupdf — installed) → Whisper STT (audio; `faster-whisper` small/base) → chunk → embed → LLM extract facts w/ importance → write candidates → status=ready. Frontend polling already works; wire progress to real task state.
+
+**Phase 5 — Adaptive memory.** Importance scoring (LLM-rated + recency/frequency), consolidation job, decay, user edit (PATCH `/memories/{id}`), forgetting (hard delete already exists), relationship/vocabulary learning from approved history (profile field refresher with consent).
+
+**Phase 6 — Voice.** Consent flow hardening (voice consent gates everything); STT in chat (push-to-talk → faster-whisper); TTS replies (Azure TTS / Piper locally) tied to persona; voice cloning only after legal review + explicit own-voice consent (RVC/openvoice-class tooling); audio streaming to app; persona↔voice binding; `is_voice_enabled` becomes real.
+
+**Phase 7 — Azure production.** Postgres Flexible Server + pgvector; Blob Storage; Key Vault; App Service/Container Apps + managed identity; Application Gateway/TLS; Azure Monitor; CI/CD (build, test, migrate, deploy); backup/PITR; data residency review for voice data.
+
+**Phase 8 — Quality gate.** Test pyramid (unit/integration/api e2e), coverage floor, load smoke; threat model re-check; privacy policy & data-export endpoint implementation (`/users/{id}/export` made real — JSON dump of user's rows + blob list); GDPR-style delete verification end-to-end.
+
+## 18. Estimated Complexity of Each Phase
+
+| Phase | Complexity | Indicative effort (1 senior eng) | Main risk |
+|---|---|---|---|
+| 0 Repo hygiene & config | **Low** | 0.5–1 day | Accidental commit of secrets before cleanup |
+| 1 Auth + authorization | **Medium** | 3–6 days (incl. frontend token flow) | Migrating existing sessions; IDOR regression |
+| 2 Migrations + Postgres + pgvector + Blob abstraction | **Medium** | 3–5 days | SQLite→PG data migration of existing DB |
+| 3 RAG + LLM (streaming, Azure OpenAI/Ollama facade) | **High** | 1–2 weeks | Retrieval quality tuning; prompt budget |
+| 4 Async ETL + Whisper ingest | **High** | 1–2 weeks | Queue reliability; large-file handling; parse edge cases |
+| 5 Adaptive memory (scoring/consolidation/edit) | **High** | 1–2 weeks | Extraction hallucination; user trust in auto-memories |
+| 6 Voice (STT + TTS + cloning/consent) | **Very High** | 3–6 weeks | Cloning ethics/legal; latency; mobile audio UX |
+| 7 Azure productionization | **Medium–High** | 1–2 weeks | Managed identity/Key Vault wiring; cost control |
+| 8 Tests, CI, compliance endpoints | **Medium** | 1 week | Legacy fake pipeline removal touching frontend |
+
+Total to a credible beta: roughly **8–12 weeks** single senior full-stack + part-time PM/legal for voice consent; phases 1–4 are the critical path and are prerequisites for any external user testing.
+
+---
+
+## Status Roll-up
+
+| Area | Verdict |
+|---|---|
+| Backend framework & startup | IMPLEMENTED AND VERIFIED |
+| CRUD APIs (auth/personas/memories/uploads/chat) | IMPLEMENTED AND VERIFIED |
+| LLM reply path | PARTIALLY IMPLEMENTED; BLOCKED locally (Ollama absent) — fallback-only in practice |
+| RAG / vector search | NOT IMPLEMENTED |
+| Memory learning/adaptivity/consolidation | NOT IMPLEMENTED (consent-gated store only) |
+| Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED (upload box + flags only) |
+| AuthN/AuthZ / user isolation | NOT IMPLEMENTED (dev bypass default-on) |
+| Azure integration | NOT IMPLEMENTED (0/7) |
+| Background workers / async ETL | NOT IMPLEMENTED (time-based simulation) |
+| DB schema (multi-user, multi-persona) | IMPLEMENTED AND VERIFIED |
+| Migrations | NOT IMPLEMENTED |
+| Frontend↔backend wiring | IMPLEMENTED BUT UNVERIFIED (code wiring checked; not executed in a device) |
+| Tests / CI | NOT IMPLEMENTED |
+| Data at rest/in transit encryption | NOT IMPLEMENTED |
+
+**Do not ship, demo to external users, or load personal data into this build.** The preservation principle holds: the FastAPI app, SQLAlchemy models, Pydantic schemas, and Expo screens are sound scaffolding for the roadmap above — none of it needs discarding; it needs securing, and then the eleven missing components in §14 bolted on in the order of §17.
