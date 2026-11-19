@@ -8,6 +8,7 @@ TTS_BACKEND:
 
 import logging
 import math
+import time
 import struct
 import wave
 import io
@@ -56,6 +57,7 @@ def _speak_remote(text: str, reference_audio_path: str, language: str | None) ->
         raise TTSUnavailableError("httpx is required for TTS_BACKEND=remote") from exc
 
     url = f"{config.TTS_SERVICE_URL}/synthesize"
+    start = time.monotonic()
     try:
         with open(reference_audio_path, "rb") as handle:
             files = {"reference_audio": ("reference", handle, "application/octet-stream")}
@@ -71,8 +73,9 @@ def _speak_remote(text: str, reference_audio_path: str, language: str | None) ->
             )
         resp.raise_for_status()
     except Exception as exc:
-        logger.warning("TTS remote call failed (%s): %s", url, exc)
+        logger.warning("TTS remote call failed after %.0fms (%s): %s", (time.monotonic() - start) * 1000, url, exc)
         raise TTSUnavailableError(f"TTS service call failed: {exc}") from exc
+    logger.info("tts synthesize ok in %.0fms (%s)", (time.monotonic() - start) * 1000, url)
 
     media = resp.headers.get("content-type", "audio/wav").split(";")[0].strip().lower()
     fmt = media.replace("audio/", "") or "wav"

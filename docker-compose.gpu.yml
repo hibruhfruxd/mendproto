@@ -1,0 +1,78 @@
+# Mendaly GPU host — Ollama (Qwen3-4B + nomic-embed-text) and MOSS-TTS
+#
+# Host requirements: NVIDIA GPU (16-24 GB for MOSS-TTS-Local-Transformer),
+# NVIDIA driver + NVIDIA Container Toolkit, `nvidia-ctk runtime configure
+# --runtime=docker` (see DEPLOY.md). The backend VM reaches this host over
+# HTTP only; firewall ports 11434/8100 to the backend VM's private IP.
+#
+#   docker compose -f docker-compose.gpu.yml up -d
+#   docker compose -f docker-compose.gpu.yml logs -f ollama-pull   # watch model downloads
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mendaly-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: "30m"
+      OLLAMA_MAX_LOADED_MODELS: "2"
+      OLLAMA_NUM_PARALLEL: "2"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      start_period: 45s
+      retries: 5
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    container_name: mendaly-ollama-pull
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["ollama pull qwen3:4b && ollama pull nomic-embed-text"]
+    restart: "no"
+
+  tts-server:
+    build: ./tts_server
+    image: mendaly-tts-server:latest
+    container_name: mendaly-tts-server
+    ports:
+      - "8100:8100"
+    environment:
+      ENV: production
+      TTS_SERVICE_TOKEN: ${TTS_SERVICE_TOKEN:?Set TTS_SERVICE_TOKEN in the shell or a .env file next to this compose file}
+      TTS_ENGINE: ${TTS_ENGINE:-omni_proxy}
+      TTS_MODEL_ID: ${TTS_MODEL_ID:-OpenMOSS-Team/MOSS-TTS-v1.5}
+      OMNI_BASE_URL: ${OMNI_BASE_URL:-http://127.0.0.1:8091}
+      OMNI_MODEL: ${OMNI_MODEL:-OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5}
+      OMNI_REF_TEXT: ${OMNI_REF_TEXT:-}
+      OMNI_TIMEOUT: ${OMNI_TIMEOUT:-300}
+      HF_HOME: /root/.cache/huggingface
+    volumes:
+      - tts-models:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  ollama:
+  tts-models:

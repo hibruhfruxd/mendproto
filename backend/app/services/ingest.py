@@ -21,6 +21,7 @@ from .. import config
 from ..database import SessionLocal
 from ..models import EnhancedTextMemory, RawMemoryUpload
 from . import llm, stt
+from . import storage as storage_module
 
 logger = logging.getLogger("mendaly.ingest")
 
@@ -81,15 +82,42 @@ def extract_candidates(transcript: str, source_type: str) -> List[Dict[str, str]
     return candidates
 
 
+def _read_upload_bytes(path: str) -> Optional[bytes]:
+    """Return upload bytes from the local filesystem or the storage backend.
+
+    raw_s3_uri holds an absolute local path for LOCAL_BACKEND=local installs
+    (and pre-migration rows), or a blob key for STORAGE_BACKEND=azure.
+    """
+    if os.path.exists(path):
+        with open(path, "rb") as handle:
+            return handle.read()
+    try:
+        storage = storage_module.get_storage()
+        if storage.exists(path):
+            return storage.read(path)
+    except Exception:
+        logger.warning("upload read failed for %s", path, exc_info=True)
+    return None
+
+
 def _obtain_text(upload: RawMemoryUpload) -> Optional[str]:
     path = upload.raw_s3_uri
-    if not path or not os.path.exists(path):
+    if not path:
         return None
     ext = Path(path).suffix.lower().lstrip(".")
     if ext in config.AUDIO_EXTENSIONS:
-        source_path = path
+        source_path = path if os.path.exists(path) else None
+        temp_source = None
         temp_wav = None
         try:
+            if source_path is None:
+                data = _read_upload_bytes(path)
+                if data is None:
+                    return None
+                with tempfile.NamedTemporaryFile(suffix=f".{ext or 'wav'}", delete=False, dir=str(config.UPLOAD_DIR)) as tmp:
+                    temp_source = tmp.name
+                    tmp.write(data)
+                source_path = temp_source
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False, dir=str(config.UPLOAD_DIR)) as tmp:
                 temp_wav = tmp.name
             stt.convert_to_wav16k(source_path, temp_wav)
@@ -100,12 +128,16 @@ def _obtain_text(upload: RawMemoryUpload) -> Optional[str]:
                 )
             return stt.transcribe(temp_wav)["text"]
         finally:
-            if temp_wav and os.path.exists(temp_wav):
-                try:
-                    os.unlink(temp_wav)
-                except OSError:
-                    logger.warning("Could not delete temp file %s", temp_wav)
-    return Path(path).read_bytes().decode("utf-8", errors="replace")
+            for temp in (temp_wav, temp_source):
+                if temp and os.path.exists(temp):
+                    try:
+                        os.unlink(temp)
+                    except OSError:
+                        logger.warning("Could not delete temp file %s", temp)
+    data = _read_upload_bytes(path)
+    if data is None:
+        return None
+    return data.decode("utf-8", errors="replace")
 
 
 def run_upload_job(upload_id: str) -> None:

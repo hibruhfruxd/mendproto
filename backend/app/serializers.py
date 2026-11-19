@@ -9,6 +9,16 @@ def iso(dt: datetime | None) -> str | None:
     return dt.isoformat().replace("+00:00", "Z")
 
 
+def user_out(u) -> dict:
+    return {
+        "user_id": u.user_id,
+        "email": u.email,
+        "full_name": u.full_name,
+        "ethics_policy_accepted": u.ethics_policy_accepted,
+        "created_at": iso(u.created_at),
+    }
+
+
 def persona_out(p) -> dict:
     return {
         "persona_id": p.persona_id,
@@ -36,10 +46,17 @@ def memory_out(m) -> dict:
 
 
 def message_out(m) -> dict:
+    audio_key = getattr(m, "voice_audio_key", None)
+    persona_id = m.persona_id
     return {
         "id": m.message_id,
-        "persona_id": m.persona_id,
+        "persona_id": persona_id,
         "sender": m.sender,
         "text": m.message_text,
         "created_at": iso(m.created_at),
+        "voice": {
+            "requested": bool(getattr(m, "voice_requested", False)),
+            "status": getattr(m, "voice_status", None),
+            "audio_url": f"/personas/{persona_id}/messages/{m.message_id}/audio" if audio_key else None,
+        },
     }

@@ -528,14 +528,14 @@ Total to a credible beta: roughly **8–12 weeks** single senior full-stack + pa
 | LLM reply path | PARTIALLY IMPLEMENTED; BLOCKED locally (Ollama absent) — fallback-only in practice |
 | RAG / vector search | PARTIALLY IMPLEMENTED (Mem0+Chroma wired, persona-scoped, keyword fallback; unverified until Ollama runs) — see §19 |
 | Memory learning/adaptivity/consolidation | NOT IMPLEMENTED (consent-gated store only) |
-| Voice/audio/STT/TTS/cloning | STT IMPLEMENTED AND VERIFIED; TTS IMPLEMENTED BUT UNVERIFIED (stub-verified; see §21); cloning never actually run; frontend voice flow wired (§22) |
+| Voice/audio/STT/TTS/cloning | STT IMPLEMENTED AND VERIFIED; TTS IMPLEMENTED BUT UNVERIFIED (stub-verified; see §21); cloning never actually run; frontend voice flow wired (§22); voice replies persist metadata + status poll endpoint (§24) |
 | AuthN/AuthZ / user isolation | IMPLEMENTED AND VERIFIED (JWT + ownership scoping) — see §20 |
-| Azure integration | NOT IMPLEMENTED (0/7) |
+| Azure integration | PARTIALLY IMPLEMENTED — Blob storage backend (unit-tested with mocked SDK), Dockerfiles + compose, DEPLOY.md; **nothing deployed** (no Azure account/GPU here); PostgreSQL + pgvector is design-only (`MIGRATION_PLAN.md`) — see §25 |
 | Async workers / upload ETL | PARTIALLY IMPLEMENTED — real BackgroundTasks job with transcribe+extract (§20); no queue/worker infrastructure yet |
 | DB schema (multi-user, multi-persona) | IMPLEMENTED AND VERIFIED |
-| Migrations | NOT IMPLEMENTED |
+| Migrations | PARTIALLY IMPLEMENTED (one manual, idempotent sqlite script for voice columns; `backend/scripts/migrate_001_voice_columns.py`) - no framework |
 | Frontend↔backend wiring | IMPLEMENTED BUT UNVERIFIED (code wiring checked; not executed in a device) |
-| Tests / CI | Unit/integration tests IMPLEMENTED AND VERIFIED (41 passed); no CI pipeline yet |
+| Tests / CI | Unit/integration tests IMPLEMENTED AND VERIFIED (84 passed); no CI pipeline yet |
 | Data at rest/in transit encryption | NOT IMPLEMENTED |
 
 **Do not ship, demo to external users, or load personal data into this build.** The preservation principle holds: the FastAPI app, SQLAlchemy models, Pydantic schemas, and Expo screens are sound scaffolding for the roadmap above — none of it needs discarding; it needs securing, and then the eleven missing components in §14 bolted on in the order of §17.
@@ -709,3 +709,89 @@ Security notes:
 - Frontend contract changes required — see the "Frontend changes needed" list in the task deliverable (send `Authorization: Bearer <token>`; login/signup responses gained `access_token`; `DEV_AUTH_BYPASS` gone; `/admin/*` removed; `data.json` mirror removed; token expiry 401s must be handled in-app).
 
 **Status labels refreshed:** AuthN/AuthZ / user isolation: IMPLEMENTED AND VERIFIED (was NOT IMPLEMENTED). Tests / CI: unit/integration tests IMPLEMENTED AND VERIFIED (no CI pipeline yet). Migrations: still NOT IMPLEMENTED. LLM reply path: unchanged (fallback-only until Ollama is installed).
+
+---
+
+## 24. Frontend-Contract Gaps Closed (2026-11-19)
+
+Scope: backend-only fixes for the gaps found by the frontend phase (§22). No frontend files, ML services, TTS internals, or the on-disk `mendaly.db` were touched.
+
+**What was built**
+
+| Component | Location | Status |
+|---|---|---|
+| `GET /users/me` — current user profile | `backend/app/routers/users.py`, `serializers.user_out` | IMPLEMENTED AND VERIFIED |
+| `GET /personas/{persona_id}/voice` — voice-consent state read (owner-only, 404 for foreign) | `backend/app/routers/personas.py` | IMPLEMENTED AND VERIFIED |
+| `CHAT_MAX_MESSAGE_CHARS` env var; 413 with readable message when exceeded | `backend/app/config.py`, `routers/chat.py` | IMPLEMENTED AND VERIFIED |
+| Voice message metadata persisted on `mendly_messages` (`voice_requested`, `voice_status`, `voice_audio_key`) | `backend/app/models.py`, `routers/chat.py` | IMPLEMENTED AND VERIFIED (unit/API tests; **real `mendaly.db` NOT migrated — see migration note**) |
+| `GET /personas/{persona_id}/messages/{message_id}/audio/status` — status only, no file body; existing audio endpoint unchanged | `backend/app/routers/chat.py` | IMPLEMENTED AND VERIFIED |
+| List messages now carries voice metadata (`voice` object per message) | `backend/app/serializers.py:message_out` | IMPLEMENTED AND VERIFIED |
+| Manual one-off migration script (idempotent, prints steps, defaults to `DATABASE_URL`) | `backend/scripts/migrate_001_voice_columns.py` | VERIFIED ON A THROWAWAY SQLITE COPY ONLY — never run against `mendaly.db` |
+| Tests: `backend/tests/test_frontend_contract.py` | | **19 new tests; 84 passed total, 3 integration skipped** |
+
+**New endpoints and exact response shapes (all additions; nothing removed or narrowed)**
+
+- `GET /users/me` → `200 {"user_id": str, "email": str, "full_name": str, "ethics_policy_accepted": bool, "created_at": iso|null}`. No `password_hash` or other sensitive fields. `401` without a valid token.
+- `GET /personas/{persona_id}/voice` → `200 {"persona_id": str, "is_voice_enabled": bool, "consent_verified": bool, "user_voice_consent": bool, "voice_reply_allowed": bool}`. Owner-only; `404` (never 403) for personas owned by someone else, `401` unauthenticated.
+- `POST /personas/{persona_id}/chat` with text longer than `CHAT_MAX_MESSAGE_CHARS` (default `2000`) → `413 {"detail": "Message text is too long (N characters). The limit is M characters (set CHAT_MAX_MESSAGE_CHARS to change)."}`. No message row is written; existing 200-shape unchanged otherwise.
+- `GET /personas/{persona_id}/messages/{message_id}/audio/status` → `200 {"message_id": str, "status": "not_requested"|"processing"|"ready"|"failed"|"unavailable", "format"?: str, "error"?: str}` (`format` only with `ready`; `error` only with `failed`). Never returns a file body. `404` for foreign/missing persona or message; `401` unauthenticated.
+- **Additions to existing payloads:** `message_out` (used by `GET /personas/{persona_id}/messages`) gained a `voice` object per message: `{"requested": bool, "status": str|null, "audio_url": str|null}`. `audio_url` is the existing audio endpoint path, present whenever a voice reply was requested. No other shapes changed. `POST /chat` voice response, `/auth/*`, upload/memory payloads: unchanged.
+
+**Behavioral notes**
+
+- Voice flow: `POST /chat` with `voice:true` sets `voice_requested=true` and `voice_status="processing"` on the AI message row; the background synthesis job flips the column to `ready`/`failed` (in addition to the pre-existing `audio/{message_id}.status` sidecar, still the source of truth for the file download). If `TTS_BACKEND=disabled`, `voice_status="unavailable"` is persisted — previously the frontend polled forever for an audio file that never comes.
+- `voice_audio_key` is `audio/{message_id}.wav` (same deterministic key the audio route already used).
+- The audio download route (`GET .../audio`) is byte-for-byte unchanged; the new status route never touches file bytes.
+- **Migration note (manual step required for the dev DB):** fresh databases (all tests) get the columns via `create_all`. The on-disk `backend/mendaly.db` does **not** have them; run `python scripts/migrate_001_voice_columns.py` once (it is idempotent) before starting the app against it, or every message query will fail with `no such column`. Existing rows become `voice_requested=0, voice_status=NULL`.
+
+**Ownership checks (all verified in tests):** user A cannot read user B's voice-consent state or audio status (both `404`); `GET /users/me` is strictly self-scoped; audio status 404s for missing messages; 401s on all new routes without a token.
+
+**Deviations / honest limits**
+
+- `voice_status` in the DB and the `.status` sidecar file can transiently disagree (sidecar is written before the DB update; both inside the same worker). The status endpoint prefers the DB but lets a `failed` sidecar override (adds `error`), so failures are never hidden.
+- `consent_verified` in the voice-consent read is the persona-level creation consent flag; it is informational and not part of `voice_reply_allowed`.
+- `/pause`-style caveat unchanged: there is still no worker queue, so voice synthesis runs in a FastAPI BackgroundTask.
+- No new dependencies were added, so pinning is unchanged.
+- Test count went 65 → 84 (19 new). Report sections 19–23 numbers left as-is (historical); roll-up updated.
+
+---
+
+## 25. Deployment Status (2026-11-19)
+
+Scope: deployment readiness for the fixed target stack (Azure VM + Blob, Ollama+MOSS-TTS on a GPU host, SQLite unchanged). No ML behavior changes, no frontend changes, no SQLite schema changes, no queries against the real `mendaly.db`. Worked on branch `deployment/azure-readiness`.
+
+**What was built**
+
+| Component | Location | Status |
+|---|---|---|
+| Azure Blob storage backend behind `StorageBackend` (save/exists/read/iter_read/write_text/read_text/delete/ping); local disk stays the default | `backend/app/services/storage.py` | IMPLEMENTED AND VERIFIED (mocked-SDK unit tests) |
+| Uploads route through storage service (`raw_s3_uri` = absolute path for local, blob key for azure; ffprobe duration on a temp file for blob uploads) | `backend/app/routers/uploads.py`, `services/ingest.py` | IMPLEMENTED AND VERIFIED (route tests + ingest-from-blob test) |
+| Authenticated audio downloads now stream via `StreamingResponse` (`iter_read`) — no public blob URLs | `backend/app/routers/chat.py` | IMPLEMENTED AND VERIFIED (existing tests unchanged, all pass) |
+| Blob deletion when owning upload/message/persona is deleted (account deletion + persona deletion); local file deletion as before | `backend/app/routers/users.py`, `personas.py`, `services/storage.py:delete_uri` | IMPLEMENTED AND VERIFIED (tests) |
+| Production startup guards (`ENV=production`): refuse on `DEV_AUTH_BYPASS` truthy, missing `JWT_SECRET` (pre-existing), `TTS_BACKEND=remote` without `TTS_SERVICE_TOKEN`, wildcard/absent `CORS_ORIGINS` | `backend/app/config.py` | IMPLEMENTED AND VERIFIED (5 guard tests) |
+| CORS origins from env (`CORS_ORIGINS`, comma-separated; `*` dev default, explicit list required in prod) | `backend/app/config.py`, `main.py` | IMPLEMENTED AND VERIFIED |
+| `/health` expanded: database, Ollama, TTS (remote/stub/disabled), ffmpeg, storage backend + storage probe, Chroma path, Mem0 state; `degraded` (HTTP 200) when the GPU host is down | `backend/app/main.py` | IMPLEMENTED AND VERIFIED (4 new tests) |
+| Timeouts + timing logs on every GPU-host call (Ollama `/api/chat`, TTS `/synthesize`) | `backend/app/services/llm.py`, `tts.py` | IMPLEMENTED AND VERIFIED (code path; logs only) |
+| `backend/Dockerfile` (python:3.14-slim + ffmpeg, non-root, healthcheck), backend compose with `mendaly-data` volume for SQLite/Chroma/Mem0/HF cache | `backend/Dockerfile`, `docker-compose.yml`, `backend/.dockerignore` | WRITTEN, **NEVER BUILT/RUN** (no Docker on this machine) |
+| GPU host compose: `ollama/ollama` + `ollama-pull` (pulls `qwen3:4b` + `nomic-embed-text`) with NVIDIA device reservation + healthcheck; `tts_server` container from `tts_server/Dockerfile` (pytorch CUDA base) | `docker-compose.gpu.yml`, `tts_server/Dockerfile`, `tts_server/.dockerignore` | WRITTEN, **NEVER BUILT/RUN** |
+| `MIGRATION_PLAN.md` — SQLite→Azure PostgreSQL, Chroma→pgvector via Mem0 (`nomic-embed-text` kept, 768 dims; `backfill_memories.py` reindex), Alembic introduction, cutover/rollback | repo root | design only (per scope) |
+| `DEPLOY.md` — Azure-for-Students path, budget alert, VM+NSG (80/443 public only), Caddy HTTPS, Blob container, GPU host setup (driver/CUDA, toolkit, compose, model pulls, `tts_eval.py` before wiring), full env tables for both machines, backup/restore, $0 GPU quota note + hourly-GPU fallback | repo root | written; **every step unverified** |
+| Health of the deployment itself | — | NOT DEPLOYED anywhere; no Azure account or GPU in this environment |
+
+**Additions to existing contracts (nothing removed or narrowed):** `/health` gained `checks` (object) and its `status` can now be `degraded` as well as `ok`. No request/response shapes of any other endpoint changed. `STORAGE_BACKEND=azure` is opt-in; `local` remains the default and is byte-compatible with previous behavior.
+
+**New env vars:** `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_CONTAINER` (`mendaly`), `CORS_ORIGINS`, `HEALTH_TIMEOUT`. New pinned dependency: `azure-storage-blob==12.31.1`. No other dependency changes.
+
+**Docs checked instead of guessed (2026-11-19):** azure-storage-blob CHANGELOG/README on GitHub (current stable 12.31.1; 12.32.0b1 in beta), PyPI (12.31.1), Microsoft Learn Blob quickstart (`upload_blob`/`download_blob`), docs.ollama.com/docker (image `ollama/ollama`, `--gpus=all`, NVIDIA Container Toolkit apt repo, `OLLAMA_HOST`, healthcheck via `ollama list`), Docker Hub (`pytorch/pytorch:2.9.1-cuda12.8-cudnn9-runtime` exists; CUDA 12.8 suits A10-class GPUs), mem0 pgvector docs (provider `pgvector`, `connection_string`, `embedding_model_dims`, `hnsw`).
+
+**Unverified / honest limits**
+
+- Docker images were never built; compose files are YAML-validated only.
+- No Azure resource was created; NSG/Caddy/Blob/`az` steps are written from docs, not executed.
+- GPU host never run: Ollama pulls, tts_server container, MOSS synthesis quality, `scripts/tts_eval.py`.
+- The azure storage path (uploads + audio streaming) is tested with a mocked SDK only — no real Blob round-trip.
+- 413 duration-check path writes-then-deletes one blob in azure mode — functional but wasteful; noted, not changed.
+- `/health` makes live upstream calls (Ollama, TTS, Blob container exists) bounded by `HEALTH_TIMEOUT` — intentional, cheap, and returns `degraded` rather than crashing.
+- Seed credentials (`test@mendaly.dev`/`test123`) still seed on empty DBs — DEPLOY.md §5 covers deleting the seed user before going live.
+- Azure for Students GPU quota is typically zero; see DEPLOY.md §8 — the GPU host likely needs an hourly GPU provider.
+- Test count went 84 → 101 (17 new in `test_deployment.py`).

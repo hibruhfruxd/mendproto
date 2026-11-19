@@ -145,6 +145,9 @@ class MendlyMessage(Base):
     session_id: Mapped[str] = mapped_column(ForeignKey("mendly_sessions.session_id", ondelete="CASCADE"))
     sender: Mapped[str] = mapped_column(String)
     message_text: Mapped[str] = mapped_column(Text)
+    voice_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    voice_status: Mapped[str | None] = mapped_column(String, nullable=True)  # processing | ready | failed | unavailable
+    voice_audio_key: Mapped[str | None] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     persona: Mapped[Persona] = relationship(back_populates="messages")

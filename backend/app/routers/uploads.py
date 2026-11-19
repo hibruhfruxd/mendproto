@@ -1,4 +1,6 @@
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
@@ -10,6 +12,7 @@ from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import EnhancedTextMemory, Persona, RawMemoryUpload, User
 from ..serializers import memory_out
 from ..services import ingest, stt
+from ..services import storage as storage_module
 
 router = APIRouter(tags=["uploads"])
 
@@ -68,17 +71,40 @@ async def upload_memory(
     db.add(upload)
     db.flush()
 
+    dest = None
+    stored_uri = None
     if content is not None:
-        dest = config.UPLOAD_DIR / f"{upload.upload_id}_{safe_name}"
-        dest.write_bytes(content)
-        upload.raw_s3_uri = str(dest)
+        if config.STORAGE_BACKEND == "azure":
+            stored_uri = storage_module.get_storage().save(f"uploads/{upload.upload_id}_{safe_name}", content)
+        else:
+            dest = config.UPLOAD_DIR / f"{upload.upload_id}_{safe_name}"
+            dest.write_bytes(content)
+            stored_uri = str(dest)
+        upload.raw_s3_uri = stored_uri
 
     if content is not None and ext in config.AUDIO_EXTENSIONS:
-        duration = stt.probe_duration_seconds(str(dest))
+        probe_path = str(dest) if dest is not None else None
+        temp_probe = None
+        if probe_path is None:
+            with tempfile.NamedTemporaryFile(suffix=Path(safe_name).suffix or ".bin", delete=False) as tmp:
+                tmp.write(content)
+                temp_probe = tmp.name
+            probe_path = temp_probe
+        try:
+            duration = stt.probe_duration_seconds(probe_path)
+        finally:
+            if temp_probe:
+                try:
+                    os.unlink(temp_probe)
+                except OSError:
+                    pass
         if duration is not None and duration > config.UPLOAD_MAX_DURATION_SECONDS:
             db.rollback()
             try:
-                dest.unlink(missing_ok=True)
+                if dest is not None:
+                    dest.unlink(missing_ok=True)
+                elif stored_uri:
+                    storage_module.get_storage().delete(stored_uri)
             except OSError:
                 pass
             raise HTTPException(

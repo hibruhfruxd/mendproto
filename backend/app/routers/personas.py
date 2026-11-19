@@ -3,7 +3,8 @@ from sqlalchemy.orm import Session
 
 from ..database import get_db
 from ..deps import get_current_user, get_owned_persona_or_404
-from ..models import Persona, PersonaConsentLog, PersonaSynthesizedProfile, User
+from ..models import ConsentSetting, MendlyMessage, Persona, PersonaConsentLog, PersonaSynthesizedProfile, RawMemoryUpload, User
+from ..services.storage import delete_uri
 from ..schemas import CreatePersonaRequest, VoiceToggleRequest
 from ..serializers import persona_out
 
@@ -61,6 +62,20 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
     return persona_out(persona)
 
 
+@router.get("/personas/{persona_id}/voice")
+def get_persona_voice(persona_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    persona = get_owned_persona_or_404(db, persona_id, current_user)
+    consent = db.query(ConsentSetting).filter(ConsentSetting.user_id == current_user.user_id).first()
+    user_voice_consent = bool(consent and consent.voice)
+    return {
+        "persona_id": persona.persona_id,
+        "is_voice_enabled": persona.is_voice_enabled,
+        "consent_verified": persona.consent_verified,
+        "user_voice_consent": user_voice_consent,
+        "voice_reply_allowed": persona.is_voice_enabled and user_voice_consent,
+    }
+
+
 @router.post("/personas/{persona_id}/voice")
 def set_persona_voice(persona_id: str, payload: VoiceToggleRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     persona = get_owned_persona_or_404(db, persona_id, current_user)
@@ -72,6 +87,20 @@ def set_persona_voice(persona_id: str, payload: VoiceToggleRequest, db: Session 
 @router.delete("/personas/{persona_id}")
 def delete_persona(persona_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     persona = get_owned_persona_or_404(db, persona_id, current_user)
+    doomed = [
+        u.raw_s3_uri
+        for u in db.query(RawMemoryUpload).filter(RawMemoryUpload.persona_id == persona_id).all()
+        if u.raw_s3_uri
+    ]
+    doomed += [
+        row[0]
+        for row in db.query(MendlyMessage.voice_audio_key).filter(
+            MendlyMessage.persona_id == persona_id,
+            MendlyMessage.voice_audio_key.isnot(None),
+        ).all()
+    ]
     db.delete(persona)
     db.commit()
+    for uri in doomed:
+        delete_uri(uri)
     return True

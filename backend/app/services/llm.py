@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 import urllib.request
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -62,8 +63,11 @@ def _ollama_request(path: str, payload: Dict[str, Any]) -> urllib.request.Reques
 
 def _ollama_json(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     req = _ollama_request(path, payload)
+    start = time.monotonic()
     with urllib.request.urlopen(req, timeout=config.OLLAMA_TIMEOUT) as res:
-        return json.loads(res.read().decode("utf-8"))
+        result = json.loads(res.read().decode("utf-8"))
+    logger.info("ollama %s ok in %.0fms (model=%s)", path, (time.monotonic() - start) * 1000, config.OLLAMA_MODEL)
+    return result
 
 
 def _base_payload(messages: List[Dict[str, str]], stream: bool) -> Dict[str, Any]:

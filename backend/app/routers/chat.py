@@ -5,10 +5,11 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi import Response
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from .. import config
-from ..database import get_db
+from ..database import get_db, SessionLocal
 from ..deps import get_current_user, get_owned_persona_or_404, require_persona_voice_access
 from ..models import MendlyMessage, MendlySession, Persona, User
 from ..persona_engine import generate_reply
@@ -35,16 +36,31 @@ def get_or_create_session(db: Session, persona: Persona) -> MendlySession:
     return session
 
 
-def _synth_voice_and_store(persona_id: str, text: str, reference_audio: str, audio_key: str, status_key: str) -> None:
+def _set_voice_status(message_id: str, status: str) -> None:
+    db = SessionLocal()
+    try:
+        message = db.query(MendlyMessage).filter(MendlyMessage.message_id == message_id).first()
+        if message is not None:
+            message.voice_status = status
+            db.commit()
+    except Exception:
+        logger.warning("could not persist voice_status=%s for message %s", status, message_id, exc_info=True)
+    finally:
+        db.close()
+
+
+def _synth_voice_and_store(persona_id: str, text: str, reference_audio: str, audio_key: str, status_key: str, message_id: str) -> None:
     storage = storage_module.get_storage()
     try:
         audio, fmt = tts.speak(text, reference_audio, language=None)
         storage.save(audio_key, audio)
         storage.write_text(status_key, json.dumps({"status": "ready", "format": fmt}))
+        _set_voice_status(message_id, "ready")
         logger.info("voice synthesis stored for message key %s", audio_key)
     except Exception as exc:
         logger.exception("voice synthesis failed")
         storage.write_text(status_key, json.dumps({"status": "failed", "error": str(exc)[:500]}))
+        _set_voice_status(message_id, "failed")
 
 
 @router.get("/personas/{persona_id}/messages")
@@ -84,12 +100,49 @@ def message_audio(persona_id: str, message_id: str, db: Session = Depends(get_db
         return Response(status_code=503, content=json.dumps({"status": "failed", "error": status.get("error")}), media_type="application/json")
     if not storage.exists(audio_key):
         return Response(status_code=202, content=json.dumps({"status": "processing"}), media_type="application/json")
-    return Response(content=storage.read(audio_key), media_type="audio/wav")
+    return StreamingResponse(storage.iter_read(audio_key), media_type="audio/wav")
+
+
+@router.get("/personas/{persona_id}/messages/{message_id}/audio/status")
+def message_audio_status(persona_id: str, message_id: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    get_owned_persona_or_404(db, persona_id, current_user)
+    message = (
+        db.query(MendlyMessage)
+        .filter(MendlyMessage.message_id == message_id, MendlyMessage.persona_id == persona_id)
+        .first()
+    )
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+    if not message.voice_requested:
+        return {"message_id": message_id, "status": "not_requested"}
+
+    storage = storage_module.get_storage()
+    result = {"message_id": message_id, "status": message.voice_status or "processing"}
+    status_text = storage.read_text(f"audio/{message_id}.status")
+    if status_text:
+        try:
+            file_status = json.loads(status_text)
+        except json.JSONDecodeError:
+            file_status = {"status": "failed", "error": "corrupt status file"}
+        if file_status.get("status") == "failed":
+            result["status"] = "failed"
+            if file_status.get("error"):
+                result["error"] = file_status["error"]
+        elif result["status"] == "ready" and file_status.get("format"):
+            result["format"] = file_status["format"]
+    return result
 
 
 @router.post("/personas/{persona_id}/chat")
 def send_message(persona_id: str, payload: ChatRequest, background_tasks: BackgroundTasks, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     persona = get_owned_persona_or_404(db, persona_id, current_user)
+
+    if len(payload.text) > config.CHAT_MAX_MESSAGE_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Message text is too long ({len(payload.text)} characters). "
+                   f"The limit is {config.CHAT_MAX_MESSAGE_CHARS} characters (set CHAT_MAX_MESSAGE_CHARS to change).",
+        )
 
     reference_audio = None
     if payload.voice:
@@ -121,11 +174,19 @@ def send_message(persona_id: str, payload: ChatRequest, background_tasks: Backgr
 
     reply = generate_reply(db, persona, payload.text, history=history)
 
+    voice_requested = bool(payload.voice and reference_audio is not None)
+    if voice_requested:
+        voice_status = "unavailable" if config.TTS_BACKEND == "disabled" else "processing"
+    else:
+        voice_status = None
+
     ai_message = MendlyMessage(
         persona_id=persona_id,
         session_id=session.session_id,
         sender="persona_ai",
         message_text=reply,
+        voice_requested=voice_requested,
+        voice_status=voice_status,
         created_at=datetime.now(timezone.utc),
     )
     db.add(ai_message)
@@ -146,9 +207,11 @@ def send_message(persona_id: str, payload: ChatRequest, background_tasks: Backgr
         else:
             audio_key = f"audio/{ai_message.message_id}.wav"
             status_key = f"audio/{ai_message.message_id}.status"
+            ai_message.voice_audio_key = audio_key
+            db.commit()
             storage = storage_module.get_storage()
             storage.write_text(status_key, json.dumps({"status": "processing"}))
-            background_tasks.add_task(_synth_voice_and_store, persona_id, reply, reference_audio, audio_key, status_key)
+            background_tasks.add_task(_synth_voice_and_store, persona_id, reply, reference_audio, audio_key, status_key, ai_message.message_id)
             response["voice"] = {
                 "status": "processing",
                 "audio_url": f"/personas/{persona_id}/messages/{ai_message.message_id}/audio",

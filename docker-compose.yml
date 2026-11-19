@@ -1,0 +1,36 @@
+# Mendaly backend — Azure Linux VM (CPU)
+# SQLite DB, Chroma store, Mem0 history, uploads and audio all live on the
+# single `mendaly-data` volume (mounted at /data in the container).
+#
+#   1. cp backend/.env.example backend/.env   (fill in real values)
+#   2. docker compose up -d --build
+#   3. https terminates at Caddy (see DEPLOY.md) -> http://127.0.0.1:8000
+services:
+  backend:
+    build: ./backend
+    image: mendaly-backend:latest
+    container_name: mendaly-backend
+    ports:
+      - "127.0.0.1:8000:8000"   # Caddy publishes 80/443 and proxies here
+    env_file:
+      - ./backend/.env
+    environment:
+      # Anchor deployment paths to the persistent volume regardless of .env
+      DATABASE_URL: sqlite:////data/mendaly.db
+      UPLOAD_DIR: /data/uploads
+      AUDIO_STORAGE_DIR: /data/audio
+      CHROMA_PATH: /data/chroma
+      MEM0_HISTORY_PATH: /data/mem0_history.db
+      HF_HOME: /data/hf
+    volumes:
+      - mendaly-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 30s
+      timeout: 6s
+      start_period: 45s
+      retries: 3
+
+volumes:
+  mendaly-data:

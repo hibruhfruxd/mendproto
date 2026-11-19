@@ -30,6 +30,16 @@ if not JWT_SECRET:
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
 
+
+def _parse_cors(raw: str) -> list[str]:
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+_cors_raw = os.getenv("CORS_ORIGINS", "").strip()
+CORS_ORIGINS = _parse_cors(_cors_raw) if _cors_raw else ([] if IS_PRODUCTION else ["*"])
+
+HEALTH_TIMEOUT = float(os.getenv("HEALTH_TIMEOUT", "2"))
+
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")  # env override; default qwen3:4b
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "90"))
@@ -61,12 +71,33 @@ INGEST_CHUNK_CHARS = int(os.getenv("INGEST_CHUNK_CHARS", "2000"))
 INGEST_MAX_CHUNKS = int(os.getenv("INGEST_MAX_CHUNKS", "12"))
 INGEST_CANDIDATES_PER_CHUNK = int(os.getenv("INGEST_CANDIDATES_PER_CHUNK", "5"))
 
+CHAT_MAX_MESSAGE_CHARS = int(os.getenv("CHAT_MAX_MESSAGE_CHARS", "2000"))
+
 # Text-to-speech: runs on a separate GPU service, never inside this process on the dev laptop
 TTS_BACKEND = os.getenv("TTS_BACKEND", "stub").strip().lower()  # stub | remote | disabled
 TTS_SERVICE_URL = os.getenv("TTS_SERVICE_URL", "http://127.0.0.1:8100").rstrip("/")
 TTS_SERVICE_TOKEN = os.getenv("TTS_SERVICE_TOKEN", "")
 TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT", "60"))
 
-# Storage backend for generated audio (Azure Blob can replace LocalDiskStorage later)
-STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()  # local
+# Storage backend for uploads and generated audio (Azure Blob can replace LocalDiskStorage later)
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()  # local | azure
 AUDIO_STORAGE_DIR = Path(os.getenv("AUDIO_STORAGE_DIR", BASE_DIR / "storage" / "audio"))
+AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "")
+AZURE_STORAGE_CONTAINER = os.getenv("AZURE_STORAGE_CONTAINER", "mendaly").strip() or "mendaly"
+
+# --- Production startup guards (ENV=production only) -------------------------
+# DEV_AUTH_BYPASS no longer exists in this codebase; the guard is kept so a
+# stray env var from an old deployment can never silently weaken auth.
+DEV_AUTH_BYPASS = os.getenv("DEV_AUTH_BYPASS", "false").strip().lower() in ("1", "true", "yes", "on")
+if IS_PRODUCTION:
+    _problems = []
+    if DEV_AUTH_BYPASS:
+        _problems.append("DEV_AUTH_BYPASS is set/truthy (remove it — auth cannot be bypassed in production)")
+    if TTS_BACKEND == "remote" and not TTS_SERVICE_TOKEN:
+        _problems.append("TTS_BACKEND=remote but TTS_SERVICE_TOKEN is missing (set it, e.g. openssl rand -hex 32)")
+    if not CORS_ORIGINS or "*" in CORS_ORIGINS:
+        _problems.append("CORS_ORIGINS must list explicit origins in production (no wildcard)")
+    if _problems:
+        raise RuntimeError(
+            "ENV=production refused to start: " + "; ".join(_problems) + ". Fix these env vars (see DEPLOY.md)."
+        )

@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+mendaly.db
+mendaly.db-journal
+mendaly.db-wal
+mendaly.db-shm
+storage/
+tests/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
+Dockerfile
+.dockerignore

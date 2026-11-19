@@ -7,6 +7,7 @@ mem0ai==2.2.1
 chromadb==1.5.9
 ollama==0.6.3
 faster-whisper==1.2.1
+azure-storage-blob==12.31.1
 httpx==0.28.1
 PyJWT==2.15.1
 pytest==8.4.2
