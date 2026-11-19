@@ -24,7 +24,9 @@ function PlayButton({ uri, token }) {
 function VoiceBubble({ personaId, messageId, token }) {
     const { colors } = useTheme();
     const styles = useMemo(() => makeStyles(colors), [colors]);
-    const [state, setState] = useState({ status: 'processing' });
+    const [state, setState] = useState(
+        /** @type {{ status: 'processing' | 'ready' | 'failed', error: string | null }} */ ({ status: 'processing', error: null })
+    );
 
     useEffect(() => {
         let alive = true;
@@ -34,7 +36,7 @@ function VoiceBubble({ personaId, messageId, token }) {
                 const res = await api.pollMessageAudio(personaId, messageId);
                 if (!alive) return;
                 if (res.status === 'ready') {
-                    setState({ status: 'ready' });
+                    setState({ status: 'ready', error: null });
                     clearInterval(t);
                 } else if (res.status === 'failed') {
                     setState({ status: 'failed', error: res.error });

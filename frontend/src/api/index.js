@@ -150,7 +150,7 @@ export const api = {
         request(`/personas/${personaId}/chat`, { method: 'POST', body: JSON.stringify({ text, voice: !!voice }) }),
 
     // Poll the audio endpoint for a generated voice reply.
-    // Returns { status: 'processing' | 'ready' | 'failed', error? }
+    /** @returns {Promise<{ status: 'processing' } | { status: 'ready' } | { status: 'failed', error: string }>} */
     pollMessageAudio: async (personaId, messageId) => {
         const token = await SecureStore.getItemAsync(TOKEN_KEY);
         const res = await fetch(`${API_BASE_URL}/personas/${personaId}/messages/${messageId}/audio`, {
