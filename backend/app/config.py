@@ -60,3 +60,13 @@ AUDIO_EXTENSIONS = ("wav", "mp3", "m4a", "ogg", "webm")
 INGEST_CHUNK_CHARS = int(os.getenv("INGEST_CHUNK_CHARS", "2000"))
 INGEST_MAX_CHUNKS = int(os.getenv("INGEST_MAX_CHUNKS", "12"))
 INGEST_CANDIDATES_PER_CHUNK = int(os.getenv("INGEST_CANDIDATES_PER_CHUNK", "5"))
+
+# Text-to-speech: runs on a separate GPU service, never inside this process on the dev laptop
+TTS_BACKEND = os.getenv("TTS_BACKEND", "stub").strip().lower()  # stub | remote | disabled
+TTS_SERVICE_URL = os.getenv("TTS_SERVICE_URL", "http://127.0.0.1:8100").rstrip("/")
+TTS_SERVICE_TOKEN = os.getenv("TTS_SERVICE_TOKEN", "")
+TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT", "60"))
+
+# Storage backend for generated audio (Azure Blob can replace LocalDiskStorage later)
+STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()  # local
+AUDIO_STORAGE_DIR = Path(os.getenv("AUDIO_STORAGE_DIR", BASE_DIR / "storage" / "audio"))

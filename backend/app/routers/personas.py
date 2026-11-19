@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import get_current_user, get_owned_persona_or_404
 from ..models import Persona, PersonaConsentLog, PersonaSynthesizedProfile, User
-from ..schemas import CreatePersonaRequest
+from ..schemas import CreatePersonaRequest, VoiceToggleRequest
 from ..serializers import persona_out
 
 router = APIRouter(tags=["personas"])
@@ -58,6 +58,14 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
 
     db.commit()
     db.refresh(persona)
+    return persona_out(persona)
+
+
+@router.post("/personas/{persona_id}/voice")
+def set_persona_voice(persona_id: str, payload: VoiceToggleRequest, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    persona = get_owned_persona_or_404(db, persona_id, current_user)
+    persona.is_voice_enabled = payload.enabled
+    db.commit()
     return persona_out(persona)
 
 

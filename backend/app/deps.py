@@ -2,8 +2,12 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+import os
+from pathlib import Path
+
+from .config import AUDIO_EXTENSIONS
 from .database import get_db
-from .models import Persona, User
+from .models import ConsentSetting, Persona, RawMemoryUpload, User
 from .security import decode_access_token
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -38,3 +42,38 @@ def get_owned_persona_or_404(db: Session, persona_id: str, user: User) -> Person
     if not persona:
         raise HTTPException(status_code=404, detail="Persona not found")
     return persona
+
+
+def find_reference_audio(db: Session, persona_id: str) -> str | None:
+    """Latest uploaded audio file for this persona that still exists on disk."""
+    rows = (
+        db.query(RawMemoryUpload)
+        .filter(RawMemoryUpload.persona_id == persona_id, RawMemoryUpload.raw_s3_uri.isnot(None))
+        .order_by(RawMemoryUpload.created_at.desc())
+        .all()
+    )
+    for upload in rows:
+        uri = upload.raw_s3_uri or ""
+        ext = Path(uri).suffix.lower().lstrip(".")
+        if ext in AUDIO_EXTENSIONS and os.path.exists(uri):
+            return uri
+    return None
+
+
+def require_persona_voice_access(db: Session, persona_id: str, user: User) -> tuple[Persona, str]:
+    """Enforce server-side voice consent + ownership; return (persona, reference_audio_path).
+
+    404 when the persona doesn't exist / isn't the caller's;
+    403 when voice consent is missing (persona-level or user-level);
+    404 when no usable reference audio was uploaded for this persona.
+    """
+    persona = get_owned_persona_or_404(db, persona_id, user)
+    if not persona.is_voice_enabled:
+        raise HTTPException(status_code=403, detail="Voice replies are not enabled for this persona. Enable voice consent for the persona first.")
+    consent = db.query(ConsentSetting).filter(ConsentSetting.user_id == user.user_id).first()
+    if not consent or not consent.voice:
+        raise HTTPException(status_code=403, detail="Voice consent not granted in your consent settings.")
+    reference = find_reference_audio(db, persona.persona_id)
+    if not reference:
+        raise HTTPException(status_code=404, detail="No uploaded voice reference for this persona. Upload an audio file first.")
+    return persona, reference

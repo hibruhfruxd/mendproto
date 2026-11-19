@@ -57,6 +57,11 @@ class ApproveMemoriesRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     text: str = Field(min_length=1)
+    voice: bool = False
+
+
+class VoiceToggleRequest(BaseModel):
+    enabled: bool
 
 
 class PrivacyPrefs(BaseModel):

@@ -528,7 +528,7 @@ Total to a credible beta: roughly **8–12 weeks** single senior full-stack + pa
 | LLM reply path | PARTIALLY IMPLEMENTED; BLOCKED locally (Ollama absent) — fallback-only in practice |
 | RAG / vector search | PARTIALLY IMPLEMENTED (Mem0+Chroma wired, persona-scoped, keyword fallback; unverified until Ollama runs) — see §19 |
 | Memory learning/adaptivity/consolidation | NOT IMPLEMENTED (consent-gated store only) |
-| Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED (upload box + flags only) |
+| Voice/audio/STT/TTS/cloning | STT IMPLEMENTED AND VERIFIED; TTS IMPLEMENTED BUT UNVERIFIED (stub-verified; see §21); cloning never actually run |
 | AuthN/AuthZ / user isolation | IMPLEMENTED AND VERIFIED (JWT + ownership scoping) — see §20 |
 | Azure integration | NOT IMPLEMENTED (0/7) |
 | Async workers / upload ETL | PARTIALLY IMPLEMENTED — real BackgroundTasks job with transcribe+extract (§20); no queue/worker infrastructure yet |
@@ -603,7 +603,46 @@ Details:
 
 ---
 
-## 21. Security Status (2026-11-19)
+## 21. TTS and Voice Cloning Status (2026-11-19)
+
+Scope: text-to-speech with voice cloning, as a **separate GPU service**. Auth, the upload/STT pipeline, and the frontend were not touched. No SQLite schema changes.
+
+**Architecture:** backend never runs TTS itself — it calls `tts_server/` (its own folder, requirements and README, not imported by the backend) over HTTP. The dev laptop's 4 GB RTX 2050 is untouched.
+
+**What was built**
+
+| Component | Location | Status |
+|---|---|---|
+| TTS client interface `speak(text, reference_audio_path, language=None) -> (bytes, format)` | `backend/app/services/tts.py` | IMPLEMENTED AND VERIFIED (stub path E2E) |
+| Standalone GPU TTS server (FastAPI, bearer token, `/synthesize` + `/health`) | `tts_server/app/main.py` | IMPLEMENTED BUT UNVERIFIED (mock engine only) |
+| Swap-point voice engine (transformers / omni_proxy / mock) | `tts_server/app/engine.py` | IMPLEMENTED BUT UNVERIFIED on GPU (code transcribed from official HF card; **never executed on GPU**) |
+| Consent + ownership enforced server-side | `backend/app/deps.py:require_persona_voice_access` | IMPLEMENTED AND VERIFIED |
+| Reference audio constrained to files the user uploaded for that persona | `deps.find_reference_audio` | IMPLEMENTED AND VERIFIED |
+| Chat voice replies (flag on request, async synthesis, pollable audio URL) | `backend/app/routers/chat.py` | IMPLEMENTED AND VERIFIED (stub) |
+| Storage interface (local disk now; Azure Blob later) | `backend/app/services/storage.py` | IMPLEMENTED AND VERIFIED |
+| Voice-enable endpoint (`POST /personas/{id}/voice`) | `backend/app/routers/personas.py` | IMPLEMENTED AND VERIFIED |
+| Audio poll endpoint (`GET /personas/{id}/messages/{message_id}/audio`) | `backend/app/routers/chat.py` | IMPLEMENTED AND VERIFIED |
+| Tests: `tests/test_tts.py` (backend), `tts_server/tests/test_server.py` | | **15 tests; 65 passed backend, 6 passed tts_server** |
+
+**MOSS-TTS choice (verified against official sources, Nov 2026):** for 16-24 GB VMs with Hindi support → **MOSS-TTS-Local-Transformer-v1.5** (Qwen3-4B backbone + ~2B codec ≈ 12 GB; 31 languages incl. hi/en; native streaming; via vLLM-Omni/SGLang-Omni, `omni_proxy` engine). Alternatives documented in `tts_server/README.md`: MOSS-TTS-v1.5 8B (official H100 80 GB recipe; not for 16-24 GB except via unverified GGUF `low_memory` staged loading), MOSS-TTS-Realtime 1.7B (official A10G 24 GB recipe, ~180 ms TTFB; **Hindi support unverified**).
+
+**Consent model (both required, enforced server-side):** persona-level `Persona.is_voice_enabled` (settable via new `POST /personas/{id}/voice {enabled: bool}`) **and** user-level `ConsentSetting.voice` (existing consent PUT; the frontend's "Needed for voice personas" toggle) **and** ownership (404 otherwise) **and** an uploaded audio file for that persona (else 404 — never an arbitrary client-supplied path).
+
+**Chat integration (contract additions, existing behavior unchanged):** `ChatRequest.voice: bool = False` (optional). When `voice: true`: consent gate runs **before** text generation (hard 403/404 on refusal); text reply is returned immediately as usual; audio synthesis runs in BackgroundTasks; response gains `"voice": {"status": "processing", "audio_url": "/personas/{id}/messages/{mid}/audio"}`. Poll the URL: `202 processing` → `200 audio/wav` (ready) or `503 failed` (with reason). If TTS is disabled/fails: text reply still returned normally, `"voice": {"status": "unavailable"|"processing"}` respectively. No schema changes — audio + a tiny `.status` sidecar are stored under `AUDIO_STORAGE_DIR` (default `backend/storage/audio/`).
+
+**Env vars:** `TTS_BACKEND` (`stub` default / `remote` / `disabled`), `TTS_SERVICE_URL`, `TTS_SERVICE_TOKEN`, `TTS_TIMEOUT`, `STORAGE_BACKEND` (`local`), `AUDIO_STORAGE_DIR`. tts_server: `TTS_SERVICE_TOKEN`, `TTS_ENGINE` (`transformers`/`omni_proxy`/`mock`), `TTS_MODEL_ID`, `TTS_DEVICE`, `TTS_DTYPE`, `OMNI_BASE_URL`, `OMNI_MODEL`, `OMNI_REF_TEXT`, `OMNI_TIMEOUT`, `MAX_TEXT_CHARS`, `MAX_REFERENCE_BYTES`, `ENV` (production requires `TTS_SERVICE_TOKEN`).
+
+**Could not verify:** nothing TTS-model-related was executed — no GPU was available. The `transformers` engine is a verbatim transcription of the official MOSS-TTS-v1.5 quick start; the `omni_proxy` payload shape comes from the official vLLM-Omni recipe; the Local-Transformer-v1.5 exact serving checkpoint name and `ref_text` requirement are per official docs but not run here. Run `python scripts/tts_eval.py --reference ref.wav` on the rented VM first and judge by ear (Hindi/English/Hinglish sentence set included).
+
+**Known limitations:** audio poll returns `202` until background synthesis finishes; there is no job table (by design — no schema changes), so a crash mid-synthesis leaves a stale `.status` = `processing` until retry; `.status` files must be cleaned periodically; `/personas/{id}/voice` enablement is not yet wired into the frontend.
+
+The old roll-up voice row **"Voice/audio/STT/TTS/cloning | NOT IMPLEMENTED"** should now read: STT+LLM done, TTS implemented BUT UNVERIFIED — no real cloned voice has been heard anywhere yet.
+
+---
+
+## 22. Security Status (2026-11-19)
+
+Scope: authN/authZ, ownership, data-leak hygiene, repo hygiene. LLM/RAG/upload-ETL/voice code logic unchanged.
 
 Scope: authN/authZ, ownership, data-leak hygiene, repo hygiene. LLM/RAG/upload-ETL/voice code logic unchanged.
 
