@@ -1,46 +1,17 @@
-import json
-import re
-import urllib.request
+import logging
 
 from . import config
+from .services import llm, memory
 
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "is", "are", "was", "were", "to", "of", "in", "on",
-    "at", "for", "with", "about", "me", "my", "i", "you", "your", "what", "how", "when",
-    "did", "do", "does", "have", "has", "had", "it", "its", "that", "this", "be", "am",
-}
+logger = logging.getLogger("mendaly.persona_engine")
 
 
-def _tokens(text):
-    return set(re.findall(r"[a-z0-9']+", (text or "").lower())) - _STOPWORDS
+def retrieve_memories(db, persona_id, query_text, limit=5):
+    """Kept for backwards compatibility — delegates to the memory service."""
+    return memory.search(persona_id, query_text, limit=limit, db=db)
 
 
-def retrieve_memories(db, persona_id, query_text, limit=4):
-    from .models import EnhancedTextMemory
-
-    rows = (
-        db.query(EnhancedTextMemory)
-        .filter(EnhancedTextMemory.persona_id == persona_id,
-                EnhancedTextMemory.approved_for_llm_training.is_(True))
-        .order_by(EnhancedTextMemory.approved_at.desc())
-        .all()
-    )
-    if not rows:
-        return []
-
-    query_tokens = _tokens(query_text)
-    scored = [(len(query_tokens & _tokens(f"{mem.context_prompt or ''} {mem.persona_response or ''}")), mem) for mem in rows]
-    keyword_scored = sorted(
-        [(score, mem) for score, mem in scored if score > 0],
-        key=lambda item: (item[0], item[1].approved_at or item[1].original_timestamp),
-        reverse=True,
-    )
-    if keyword_scored:
-        return [mem for _, mem in keyword_scored[:limit]]
-    return rows[:limit]
-
-
-def build_system_prompt(persona, profile, memories):
+def build_system_prompt(persona, profile):
     lines = [
         f"You are {persona.display_name}, the user's {persona.relationship_label}.",
         f"You are an AI recreation of {persona.display_name} — not the real person.",
@@ -61,49 +32,23 @@ def build_system_prompt(persona, profile, memories):
         if profile.avoid_topics:
             lines.append(f"Avoid these topics completely: {', '.join(profile.avoid_topics)}. Gently steer the conversation elsewhere if they come up.")
     lines.append("Keep replies short (1-4 sentences), warm and conversational, like real chat messages — not essays.")
-    if memories:
-        lines.append("Shared memories for context — reference them naturally, never list them:")
-        for mem in memories:
-            title = (mem.context_prompt or "memory").strip()
-            body = (mem.persona_response or "").strip()
-            lines.append(f"- {title}: {body[:300]}")
     lines.append("If you do not know a specific fact about the real person, stay in character and say so rather than inventing it.")
     return "\n".join(lines)
-
-
-def _ollama_json(path, payload=None, timeout=None):
-    url = f"{config.OLLAMA_BASE_URL}{path}"
-    headers = {"Content-Type": "application/json"}
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST" if payload is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout or config.OLLAMA_TIMEOUT) as res:
-        return json.loads(res.read().decode("utf-8"))
-
-
-def _pick_model():
-    if config.OLLAMA_MODEL:
-        return config.OLLAMA_MODEL
-    try:
-        tags = _ollama_json("/api/tags", timeout=5)
-    except Exception:
-        return None
-    models = tags.get("models") or []
-    return models[0]["name"] if models else None
 
 
 def _rule_based_reply(persona, memories):
     name = persona.display_name
     if memories:
         mem = memories[0]
-        title = (mem.context_prompt or "").strip()
-        body = (mem.persona_response or "").strip()
+        title = (mem.get("title") or "").strip() if isinstance(mem, dict) else ""
+        body = (mem.get("text") or "").strip() if isinstance(mem, dict) else ""
         if body:
             return f"{name} here. That reminds me of {title or 'something from before'} — {body[:200].rstrip('.')}. It means a lot that you came. (offline reply)"
         return f"{name} here. It reminds me of {title}. It means a lot that you came. (offline reply)"
     return f"{name} here. I hear you. It means a lot that you reached out. (offline reply)"
 
 
-def generate_reply(db, persona, user_text):
+def generate_reply(db, persona, user_text, history=None):
     from .models import MendlyMessage, PersonaSynthesizedProfile
 
     profile = (
@@ -111,35 +56,25 @@ def generate_reply(db, persona, user_text):
         .filter(PersonaSynthesizedProfile.persona_id == persona.persona_id)
         .first()
     )
-    memories = retrieve_memories(db, persona.persona_id, user_text)
-    system_prompt = build_system_prompt(persona, profile, memories)
+    memories = memory.search(persona.persona_id, user_text, limit=5, db=db)
+    system_prompt = build_system_prompt(persona, profile)
 
-    history = (
-        db.query(MendlyMessage)
-        .filter(MendlyMessage.persona_id == persona.persona_id)
-        .order_by(MendlyMessage.created_at.desc())
-        .limit(8)
-        .all()
-    )
-    history.reverse()
-
-    messages = [{"role": "system", "content": system_prompt}]
-    for msg in history:
-        role = "user" if msg.sender == "user" else "assistant"
-        messages.append({"role": role, "content": msg.message_text})
+    if history is None:
+        history_rows = (
+            db.query(MendlyMessage)
+            .filter(MendlyMessage.persona_id == persona.persona_id)
+            .order_by(MendlyMessage.created_at.desc())
+            .limit(8)
+            .all()
+        )
+        history_rows.reverse()
+        history = [
+            {"role": "user" if msg.sender == "user" else "assistant", "content": msg.message_text}
+            for msg in history_rows
+        ]
 
     try:
-        model = _pick_model()
-        if not model:
-            return _rule_based_reply(persona, memories)
-        payload = {
-            "model": model,
-            "messages": messages,
-            "stream": False,
-            "options": {"temperature": 0.8},
-        }
-        result = _ollama_json("/api/chat", payload)
-        reply = (result.get("message") or {}).get("content", "").strip()
-        return reply or _rule_based_reply(persona, memories)
-    except Exception:
+        return llm.generate(system_prompt, memories, history, user_text)
+    except llm.LLMUnavailableError:
+        logger.warning("Using rule-based offline reply for persona %s", persona.persona_id)
         return _rule_based_reply(persona, memories)
