@@ -1,5 +1,6 @@
 import logging
 import urllib.request
+from datetime import datetime, timezone
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -7,7 +8,7 @@ from sqlalchemy import text
 
 from . import config
 from .database import init_db, SessionLocal
-from .routers import auth, chat, memories, personas, uploads, users
+from .routers import admin, audio, auth, chat, memories, personas, uploads, users
 from .seed import seed_if_empty
 from .services import stt, storage as storage_module
 from .services import memory as memory_service
@@ -34,12 +35,44 @@ app.add_middleware(
 init_db()
 seed_if_empty()
 
+
+def _recover_stale_jobs():
+    """Mark jobs left in in-flight states after a restart as failed/retryable (no in-memory queue survives restart)."""
+    from .models import AudioRecord, RawMemoryUpload
+    db = SessionLocal()
+    try:
+        now = datetime.now(timezone.utc)
+        # Audio
+        for r in db.query(AudioRecord).filter(AudioRecord.transcription_status.in_(["queued", "processing"])).all():
+            r.transcription_status = "failed"
+            r.transcription_error = (r.transcription_error or "")[:800] + " | recovered: server restarted while job was in-flight"
+            r.last_transcription_at = now
+            r.updated_at = now
+        # Upload ingest
+        for u in db.query(RawMemoryUpload).filter(RawMemoryUpload.status.in_(["queued", "transcribing", "extracting"])).all():
+            u.status = "failed"
+            u.error_message = (u.error_message or "")[:1800] + " | recovered: server restarted while job was in-flight"
+        db.commit()
+    except Exception:
+        logger.exception("stale job recovery failed")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+_recover_stale_jobs()
+
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(personas.router)
 app.include_router(memories.router)
 app.include_router(uploads.router)
 app.include_router(chat.router)
+app.include_router(audio.router)
+app.include_router(admin.router)
 
 
 def _check_db() -> str:

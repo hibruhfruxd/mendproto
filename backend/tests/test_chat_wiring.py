@@ -18,7 +18,9 @@ def test_chat_endpoint_uses_llm_and_returns_reply(monkeypatch, user_and_persona,
     client = TestClient(app)
     res = client.post(f"/personas/{persona.persona_id}/chat", json={"text": "hello amma"}, headers=auth_headers)
     assert res.status_code == 200
-    assert res.json() == {"reply": " Sit, I made chai. "}
+    body = res.json()
+    assert body["reply"] == " Sit, I made chai. "
+    assert "message_id" in body
     memory_add.assert_called_once()
     args = memory_add.call_args.args
     assert args[0] == persona.persona_id

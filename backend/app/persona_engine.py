@@ -8,6 +8,15 @@ logger = logging.getLogger("mendaly.persona_engine")
 
 def retrieve_memories(db, persona_id, query_text, limit=5):
     """Kept for backwards compatibility — delegates to the memory service."""
+    try:
+        from .models import ConsentSetting, Persona
+        persona = db.query(Persona).filter(Persona.persona_id == persona_id).first()
+        if persona:
+            consent = db.query(ConsentSetting).filter(ConsentSetting.user_id == persona.user_id).first()
+            if consent is not None and not consent.store_memories:
+                return []
+    except Exception:
+        pass
     return memory.search(persona_id, query_text, limit=limit, db=db)
 
 

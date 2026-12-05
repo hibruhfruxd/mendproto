@@ -1,4 +1,4 @@
-"""Persona-scoped memory service.
+﻿"""Persona-scoped memory service.
 
 Uses Mem0 (open source, self-hosted) with a local Chroma vector store and
 Ollama for both Mem0's LLM and its embedder, so no external API key is
@@ -75,7 +75,7 @@ def _get_mem0():
         )
     except Exception:
         logger.warning(
-            "Mem0 unavailable — falling back to keyword memory search over SQLite",
+            "Mem0 unavailable â€” falling back to keyword memory search over SQLite",
             exc_info=True,
         )
         _mem0_failed = True
@@ -145,7 +145,7 @@ def _sqlite_fallback_search(db, persona_id: str, query_text: str, limit: int) ->
     ]
 
 
-def add(persona_id: str, text) -> bool:
+def add(persona_id: str, text, metadata: Optional[Dict[str, Any]] = None) -> bool:
     """Add an exchange to Mem0 for this persona.
 
     `text` may be a string or a list of {"role", "content"} messages.
@@ -154,10 +154,12 @@ def add(persona_id: str, text) -> bool:
     """
     mem0 = _get_mem0()
     if mem0 is None:
-        logger.warning("Mem0 unavailable — skipping memory add for persona %s", persona_id)
+        logger.warning("Mem0 unavailable â€” skipping memory add for persona %s", persona_id)
         return False
     try:
-        mem0.add(text, user_id=persona_id)
+        kwargs = {"user_id": persona_id}; 
+        if metadata: kwargs["metadata"] = metadata; 
+        mem0.add(text, **kwargs)
         return True
     except Exception:
         logger.warning("Mem0 add failed for persona %s", persona_id, exc_info=True)
@@ -172,7 +174,7 @@ def search(persona_id: str, query: str, limit: int = 5, db=None) -> List[Dict[st
             items = [_mem0_item(item) for item in _results(raw)]
             if items:
                 return items[:limit]
-            logger.info("Mem0 returned no memories for persona %s — trying SQLite fallback", persona_id)
+            logger.info("Mem0 returned no memories for persona %s â€” trying SQLite fallback", persona_id)
         except Exception:
             logger.warning("Mem0 search failed for persona %s", persona_id, exc_info=True)
     return _sqlite_fallback_search(db, persona_id, query, limit)
@@ -236,3 +238,4 @@ def delete(persona_id: str, memory_id: str) -> bool:
         return True
     finally:
         db.close()
+

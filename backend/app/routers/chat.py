@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 
 from datetime import datetime, timezone
 
@@ -16,6 +17,7 @@ from ..persona_engine import generate_reply
 from ..schemas import ChatRequest
 from ..serializers import message_out
 from ..services import memory as memory_service, tts, storage as storage_module
+from .audio import _transcribe_audio_record
 
 logger = logging.getLogger("mendaly.chat")
 
@@ -49,18 +51,53 @@ def _set_voice_status(message_id: str, status: str) -> None:
         db.close()
 
 
-def _synth_voice_and_store(persona_id: str, text: str, reference_audio: str, audio_key: str, status_key: str, message_id: str) -> None:
+def _resolve_reference_audio_for_tts(reference_audio: str) -> tuple[str, str | None]:
+    """Return a local file path usable by tts.speak and optional temp path to cleanup."""
+    if os.path.exists(reference_audio):
+        return reference_audio, None
     storage = storage_module.get_storage()
     try:
-        audio, fmt = tts.speak(text, reference_audio, language=None)
-        storage.save(audio_key, audio)
-        storage.write_text(status_key, json.dumps({"status": "ready", "format": fmt}))
-        _set_voice_status(message_id, "ready")
-        logger.info("voice synthesis stored for message key %s", audio_key)
+        data = storage.read(reference_audio)
+    except Exception as exc:
+        raise RuntimeError(f"Could not read reference audio: {reference_audio}") from exc
+    import tempfile
+    ext = os.path.splitext(reference_audio)[1] or ".wav"
+    fd, tmp = tempfile.mkstemp(suffix=ext)
+    os.close(fd)
+    with open(tmp, "wb") as f:
+        f.write(data)
+    return tmp, tmp
+
+
+def _synth_voice_and_store(persona_id: str, text: str, reference_audio: str, audio_key: str, status_key: str, message_id: str) -> None:
+    storage = storage_module.get_storage()
+    tmp_path = None
+    try:
+        local_ref, tmp_path = _resolve_reference_audio_for_tts(reference_audio)
+        audio, fmt = tts.speak(text, local_ref, language=None)
+        final_key = f"audio/{message_id}.{(fmt or 'wav').lstrip('.')}"
+        storage.save(final_key, audio)
+        storage.write_text(status_key, json.dumps({"status": "ready", "format": fmt or "wav", "audio_key": final_key}))
+        db = SessionLocal()
+        try:
+            message = db.query(MendlyMessage).filter(MendlyMessage.message_id == message_id).first()
+            if message is not None:
+                message.voice_status = "ready"
+                message.voice_audio_key = final_key
+                db.commit()
+        finally:
+            db.close()
+        logger.info("voice synthesis stored for message key %s", final_key)
     except Exception as exc:
         logger.exception("voice synthesis failed")
         storage.write_text(status_key, json.dumps({"status": "failed", "error": str(exc)[:500]}))
         _set_voice_status(message_id, "failed")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 @router.get("/personas/{persona_id}/messages")
@@ -87,20 +124,25 @@ def message_audio(persona_id: str, message_id: str, db: Session = Depends(get_db
         raise HTTPException(status_code=404, detail="Message not found")
 
     storage = storage_module.get_storage()
-    audio_key = f"audio/{message_id}.wav"
     status_key = f"audio/{message_id}.status"
     status_text = storage.read_text(status_key)
-    if status_text is None:
-        return Response(status_code=202, content=json.dumps({"status": "processing"}), media_type="application/json")
-    try:
-        status = json.loads(status_text)
-    except json.JSONDecodeError:
-        status = {"status": "failed", "error": "corrupt status file"}
-    if status.get("status") == "failed":
+    status = None
+    if status_text:
+        try:
+            status = json.loads(status_text)
+        except json.JSONDecodeError:
+            status = {"status": "failed", "error": "corrupt status file"}
+    if status and status.get("status") == "failed":
         return Response(status_code=503, content=json.dumps({"status": "failed", "error": status.get("error")}), media_type="application/json")
+
+    audio_key = (status or {}).get("audio_key") or message.voice_audio_key or f"audio/{message_id}.wav"
     if not storage.exists(audio_key):
-        return Response(status_code=202, content=json.dumps({"status": "processing"}), media_type="application/json")
-    return StreamingResponse(storage.iter_read(audio_key), media_type="audio/wav")
+        if message.voice_requested:
+            return Response(status_code=202, content=json.dumps({"status": "processing"}), media_type="application/json")
+        raise HTTPException(status_code=404, detail="Audio not found")
+    fmt = ((status or {}).get("format") or audio_key.rsplit(".", 1)[-1] or "wav").lower()
+    media = "audio/wav" if fmt == "wav" else f"audio/{fmt}"
+    return StreamingResponse(storage.iter_read(audio_key), media_type=media)
 
 
 @router.get("/personas/{persona_id}/messages/{message_id}/audio/status")
@@ -128,8 +170,12 @@ def message_audio_status(persona_id: str, message_id: str, db: Session = Depends
             result["status"] = "failed"
             if file_status.get("error"):
                 result["error"] = file_status["error"]
-        elif result["status"] == "ready" and file_status.get("format"):
-            result["format"] = file_status["format"]
+        elif file_status.get("status") == "ready":
+            result["status"] = "ready"
+            if file_status.get("format"):
+                result["format"] = file_status["format"]
+    if result.get("status") == "ready":
+        result["audio_url"] = f"/personas/{persona_id}/messages/{message_id}/audio"
     return result
 
 
@@ -199,13 +245,13 @@ def send_message(persona_id: str, payload: ChatRequest, background_tasks: Backgr
         [{"role": "user", "content": payload.text}, {"role": "assistant", "content": reply}],
     )
 
-    response = {"reply": reply}
+    response = {"reply": reply, "message_id": ai_message.message_id}
     if payload.voice and reference_audio is not None:
         if config.TTS_BACKEND == "disabled":
             logger.warning("voice requested but TTS_BACKEND=disabled — returning text only")
             response["voice"] = {"status": "unavailable", "reason": "TTS is disabled (TTS_BACKEND=disabled)"}
         else:
-            audio_key = f"audio/{ai_message.message_id}.wav"
+            audio_key = f"audio/{ai_message.message_id}.pending"
             status_key = f"audio/{ai_message.message_id}.status"
             ai_message.voice_audio_key = audio_key
             db.commit()
@@ -214,6 +260,8 @@ def send_message(persona_id: str, payload: ChatRequest, background_tasks: Backgr
             background_tasks.add_task(_synth_voice_and_store, persona_id, reply, reference_audio, audio_key, status_key, ai_message.message_id)
             response["voice"] = {
                 "status": "processing",
+                "message_id": ai_message.message_id,
                 "audio_url": f"/personas/{persona_id}/messages/{ai_message.message_id}/audio",
+                "status_url": f"/personas/{persona_id}/messages/{ai_message.message_id}/audio/status",
             }
     return response

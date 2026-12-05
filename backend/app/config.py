@@ -6,13 +6,39 @@ from pathlib import Path
 logger = logging.getLogger("mendaly.config")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = BASE_DIR.parent
 
 ENV = os.getenv("ENV", "development").strip().lower()
 IS_PRODUCTION = ENV == "production"
 
-DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'mendaly.db'}")
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", BASE_DIR / "storage" / "uploads"))
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR / "data"))
+STORAGE_DIR = Path(os.getenv("STORAGE_DIR", BASE_DIR / "storage"))
+AUDIO_STORAGE_DIR = Path(os.getenv("AUDIO_STORAGE_DIR", STORAGE_DIR / "audio"))
+IMAGE_STORAGE_DIR = Path(os.getenv("IMAGE_STORAGE_DIR", STORAGE_DIR / "images"))
+DOCUMENT_STORAGE_DIR = Path(os.getenv("DOCUMENT_STORAGE_DIR", STORAGE_DIR / "documents"))
+TEMP_STORAGE_DIR = Path(os.getenv("TEMP_STORAGE_DIR", STORAGE_DIR / "temporary"))
+UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", STORAGE_DIR / "uploads"))
+CHROMA_PATH = Path(os.getenv("CHROMA_PATH", STORAGE_DIR / "chroma"))
+MEM0_HISTORY_PATH = Path(os.getenv("MEM0_HISTORY_PATH", STORAGE_DIR / "mem0_history.db"))
+
+for _p in [DATA_DIR, STORAGE_DIR, AUDIO_STORAGE_DIR, IMAGE_STORAGE_DIR, DOCUMENT_STORAGE_DIR, TEMP_STORAGE_DIR, UPLOAD_DIR, CHROMA_PATH]:
+    _p.mkdir(parents=True, exist_ok=True)
+
+_legacy_db = BASE_DIR / "mendaly.db"
+_default_db = DATA_DIR / "mendaly.db"
+_env_db = os.getenv("DATABASE_URL")
+if _env_db:
+    DATABASE_URL = _env_db
+else:
+    # Preserve existing installs: prefer legacy location if present, else use data dir.
+    if _legacy_db.exists() and not _default_db.exists():
+        DATABASE_URL = f"sqlite:///{_legacy_db.as_posix()}"
+    elif _default_db.exists():
+        DATABASE_URL = f"sqlite:///{_default_db.as_posix()}"
+    elif _legacy_db.exists():
+        DATABASE_URL = f"sqlite:///{_legacy_db.as_posix()}"
+    else:
+        DATABASE_URL = f"sqlite:///{_default_db.as_posix()}"
 
 JWT_SECRET = os.getenv("JWT_SECRET") or os.getenv("MENDALY_JWT_SECRET")
 if not JWT_SECRET:
@@ -46,8 +72,7 @@ OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "90"))
 
 MEM0_LLM_MODEL = os.getenv("MEM0_LLM_MODEL", OLLAMA_MODEL)
 MEM0_EMBEDDER_MODEL = os.getenv("MEM0_EMBEDDER_MODEL", "nomic-embed-text")
-CHROMA_PATH = Path(os.getenv("CHROMA_PATH", BASE_DIR / "storage" / "chroma"))
-MEM0_HISTORY_PATH = Path(os.getenv("MEM0_HISTORY_PATH", BASE_DIR / "storage" / "mem0_history.db"))
+# CHROMA_PATH/MEM0_HISTORY_PATH configured above via env+defaults
 
 STT_MODEL = os.getenv("STT_MODEL", "small")
 STT_DEVICE = os.getenv("STT_DEVICE", "cpu")  # CPU by design — does not compete with Ollama
@@ -81,9 +106,12 @@ TTS_TIMEOUT = float(os.getenv("TTS_TIMEOUT", "60"))
 
 # Storage backend for uploads and generated audio (Azure Blob can replace LocalDiskStorage later)
 STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()  # local | azure
-AUDIO_STORAGE_DIR = Path(os.getenv("AUDIO_STORAGE_DIR", BASE_DIR / "storage" / "audio"))
 AZURE_STORAGE_CONNECTION_STRING = os.getenv("AZURE_STORAGE_CONNECTION_STRING", "")
 AZURE_STORAGE_CONTAINER = os.getenv("AZURE_STORAGE_CONTAINER", "mendaly").strip() or "mendaly"
+
+# Backup / reconciliation
+BACKUP_DIR = Path(os.getenv("BACKUP_DIR", ROOT_DIR / "backups"))
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 # --- Production startup guards (ENV=production only) -------------------------
 # DEV_AUTH_BYPASS no longer exists in this codebase; the guard is kept so a

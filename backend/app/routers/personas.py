@@ -32,6 +32,18 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
         user_id=current_user.user_id,
         display_name=name,
         relationship_label=draft.relationship,
+        description=draft.reason,
+        personality_configuration={
+            "tone": draft.normalized_tone(),
+            "formality": draft.formality,
+            "humour": draft.humour,
+            "memoryDepth": draft.memoryDepth,
+            "phrases": draft.normalized_phrases(),
+            "avoidTopics": draft.avoidTopics,
+            "noInventedFacts": draft.noInventedFacts,
+            "alwaysLabelAI": draft.alwaysLabelAI if draft.alwaysLabelAI is not None else True,
+            "timeLimitMin": draft.normalized_time_limit_min(),
+        },
         avatar_initial=(name[:1] or "?").upper(),
         consent_verified=consent_verified,
     )
@@ -45,16 +57,22 @@ def create_persona(user_id: str, payload: CreatePersonaRequest, db: Session = De
         acknowledges_ai_not_real_person=consent.acknowledges_ai_not_real_person,
     ))
 
+    tone = draft.normalized_tone()
+    phrases = draft.normalized_phrases()
+    time_limit_min = draft.normalized_time_limit_min()
+    speaking_style = f"tone={tone}; formality={draft.formality}; humour={draft.humour}"
+    if phrases:
+        speaking_style += f"; phrases={', '.join(phrases[:8])}"
     db.add(PersonaSynthesizedProfile(
         persona_id=persona.persona_id,
         core_system_prompt=f"You are {name}, the user's {draft.relationship}. Speak in character.",
-        speaking_style_summary=f"tone={draft.tone}; formality={draft.formality}; humour={draft.humour}",
-        tone=str(draft.tone) if draft.tone is not None else None,
+        speaking_style_summary=speaking_style,
+        tone=tone,
         formality=str(draft.formality) if draft.formality is not None else None,
         humour=str(draft.humour) if draft.humour is not None else None,
         memory_depth=str(draft.memoryDepth) if draft.memoryDepth is not None else None,
         avoid_topics=draft.avoidTopics,
-        time_limit_min=draft.timeLimitMin,
+        time_limit_min=time_limit_min,
     ))
 
     db.commit()

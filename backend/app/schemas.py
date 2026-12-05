@@ -18,18 +18,61 @@ class ConsentPrefs(BaseModel):
     storeMemories: bool = True
     voice: bool = False
     personaSharing: bool = False
+    sharing: bool | None = None  # legacy frontend alias
     improve: bool = False
+
+    @property
+    def persona_sharing_value(self) -> bool:
+        if self.sharing is not None:
+            return bool(self.sharing)
+        return bool(self.personaSharing)
 
 
 class PersonaDraft(BaseModel):
     name: str = Field(min_length=1)
     relationship: str = "friend"
-    tone: str | None = None
-    formality: str | int | None = None
-    humour: str | int | None = None
-    memoryDepth: str | int | None = None
+    reason: str | None = None
+    tone: str | list[str] | None = None
+    formality: str | int | float | None = None
+    humour: str | int | float | None = None
+    memoryDepth: str | int | float | None = None
+    phrases: str | list[str] | None = None
     avoidTopics: list[str] = []
+    noInventedFacts: bool | None = None
+    alwaysLabelAI: bool | None = None
+    timeLimit: str | int | None = None
     timeLimitMin: int | None = None
+
+    def normalized_tone(self) -> str | None:
+        if self.tone is None:
+            return None
+        if isinstance(self.tone, list):
+            vals = [str(v).strip() for v in self.tone if str(v).strip()]
+            return ", ".join(vals) if vals else None
+        val = str(self.tone).strip()
+        return val or None
+
+    def normalized_phrases(self) -> list[str]:
+        if self.phrases is None:
+            return []
+        if isinstance(self.phrases, list):
+            return [str(v).strip() for v in self.phrases if str(v).strip()]
+        parts = [p.strip() for p in str(self.phrases).replace("\n", ",").split(",")]
+        return [p for p in parts if p]
+
+    def normalized_time_limit_min(self) -> int | None:
+        if self.timeLimitMin is not None:
+            try:
+                return int(self.timeLimitMin)
+            except Exception:
+                return None
+        if self.timeLimit is None:
+            return None
+        if isinstance(self.timeLimit, int):
+            return self.timeLimit
+        import re
+        m = re.search(r"(\d+)", str(self.timeLimit))
+        return int(m.group(1)) if m else None
 
 
 class PersonaConsent(BaseModel):

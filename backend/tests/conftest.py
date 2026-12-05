@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 from fastapi.testclient import TestClient
 
+from app.database import init_db
+init_db()
+
 
 @pytest.fixture()
 def client():

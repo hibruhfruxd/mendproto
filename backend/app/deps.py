@@ -44,18 +44,50 @@ def get_owned_persona_or_404(db: Session, persona_id: str, user: User) -> Person
     return persona
 
 
+def _looks_like_audio_uri(uri: str | None) -> bool:
+    if not uri:
+        return False
+    ext = Path(uri).suffix.lower().lstrip(".")
+    return ext in AUDIO_EXTENSIONS
+
+
 def find_reference_audio(db: Session, persona_id: str) -> str | None:
-    """Latest uploaded audio file for this persona that still exists on disk."""
-    rows = (
+    """Latest usable uploaded audio reference for this persona.
+
+    Supports RawMemoryUpload and AudioRecord. Prefers local existing paths for
+    the current local TTS flow, but also returns storage keys/URIs when present
+    so callers can resolve them through storage abstractions.
+    """
+    from .models import AudioRecord
+
+    candidates: list[tuple[object, str]] = []
+    upload_rows = (
         db.query(RawMemoryUpload)
         .filter(RawMemoryUpload.persona_id == persona_id, RawMemoryUpload.raw_s3_uri.isnot(None))
         .order_by(RawMemoryUpload.created_at.desc())
         .all()
     )
-    for upload in rows:
-        uri = upload.raw_s3_uri or ""
-        ext = Path(uri).suffix.lower().lstrip(".")
-        if ext in AUDIO_EXTENSIONS and os.path.exists(uri):
+    for u in upload_rows:
+        if _looks_like_audio_uri(u.raw_s3_uri):
+            candidates.append((u.created_at, u.raw_s3_uri))
+
+    audio_rows = (
+        db.query(AudioRecord)
+        .filter(AudioRecord.persona_id == persona_id, AudioRecord.file_path.isnot(None))
+        .order_by(AudioRecord.created_at.desc())
+        .all()
+    )
+    for a in audio_rows:
+        if _looks_like_audio_uri(a.file_path):
+            candidates.append((a.created_at, a.file_path))
+
+    # sort newest first; created_at may be datetime or None
+    candidates.sort(key=lambda x: (x[0] is not None, x[0]), reverse=True)
+    for _, uri in candidates:
+        if os.path.exists(uri):
+            return uri
+    for _, uri in candidates:
+        if uri:
             return uri
     return None
 
