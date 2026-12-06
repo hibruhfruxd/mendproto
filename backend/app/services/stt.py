@@ -1,12 +1,8 @@
-"""Speech-to-text service wrapping faster-whisper (CTranslate2).
+"""Speech-to-text service placeholders and audio utilities.
 
-CPU + int8 by default so STT never competes with Ollama for the GPU.
-Hindi, English and Hinglish work via language auto-detect (default);
-set STT_LANGUAGE (e.g. "hi", "en") to force one.
-
-The system ffmpeg CLI is required for 16kHz mono conversion (and ffprobe
-for duration probing). If ffmpeg is missing, audio jobs fail with a clear
-error instead of crashing the server.
+TODO(new-model): wire faster-whisper back in for transcription. The model
+name is configurable through STT_MODEL. The ffmpeg/ffprobe helpers below are
+not model-specific and remain usable by the upload pipeline.
 """
 
 import logging
@@ -31,20 +27,11 @@ def ffprobe_available() -> bool:
 
 
 def _get_model():
-    global _model
-    if _model is None:
-        from faster_whisper import WhisperModel
+    """Load the configured STT model.
 
-        logger.info(
-            "Loading faster-whisper model=%s device=%s compute_type=%s",
-            config.STT_MODEL, config.STT_DEVICE, config.STT_COMPUTE_TYPE,
-        )
-        _model = WhisperModel(
-            config.STT_MODEL,
-            device=config.STT_DEVICE,
-            compute_type=config.STT_COMPUTE_TYPE,
-        )
-    return _model
+    TODO(new-model): implement faster-whisper model loading with STT_MODEL.
+    """
+    raise NotImplementedError("TODO(new-model)")
 
 
 def reset_model_for_tests() -> None:
@@ -103,19 +90,8 @@ def probe_duration_seconds(path: str) -> Optional[float]:
 
 
 def transcribe(audio_path: str, language: Optional[str] = None) -> Dict[str, Any]:
-    model = _get_model()
-    lang = language if language is not None else config.STT_LANGUAGE
-    segments_iter, info = model.transcribe(audio_path, language=lang, beam_size=5)
-    segments = []
-    texts = []
-    for seg in segments_iter:
-        text = (seg.text or "").strip()
-        if not text:
-            continue
-        segments.append({"start": seg.start, "end": seg.end, "text": text})
-        texts.append(text)
-    return {
-        "text": " ".join(texts).strip(),
-        "language": getattr(info, "language", None),
-        "segments": segments,
-    }
+    """Transcribe audio with faster-whisper.
+
+    TODO(new-model): implement transcription with the configured STT_MODEL.
+    """
+    raise NotImplementedError("TODO(new-model)")

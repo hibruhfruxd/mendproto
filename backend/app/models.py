@@ -1,7 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from .database import Base
@@ -235,3 +234,18 @@ class ConsentRecord(Base):
     consent_status: Mapped[str] = mapped_column(String)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+class MemoryChunk(Base):
+    __tablename__ = "memory_chunks"
+
+    chunk_id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: new_id("chk"))
+    persona_id: Mapped[str] = mapped_column(ForeignKey("personas.persona_id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.user_id", ondelete="CASCADE"), index=True, nullable=True)
+    source: Mapped[str] = mapped_column(String, default="chat")  # chat | upload | manual
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String, default="approved", index=True)  # candidate | approved | rejected
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String, nullable=True)
+    embedding_dim: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    metadata_json: Mapped[dict] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

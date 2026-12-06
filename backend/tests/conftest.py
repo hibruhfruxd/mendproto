@@ -6,12 +6,11 @@ from pathlib import Path
 _TEST_DIR = tempfile.mkdtemp(prefix="mendaly_test_")
 os.environ["DATABASE_URL"] = f"sqlite:///{_TEST_DIR}/test.db"
 os.environ["UPLOAD_DIR"] = f"{_TEST_DIR}/uploads"
-os.environ["CHROMA_PATH"] = f"{_TEST_DIR}/chroma"
-os.environ["MEM0_HISTORY_PATH"] = f"{_TEST_DIR}/mem0_history.db"
 os.environ["AUDIO_STORAGE_DIR"] = f"{_TEST_DIR}/audio"
 os.environ["ENV"] = "development"
 os.environ.setdefault("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-os.environ.setdefault("OLLAMA_MODEL", "qwen3:4b")
+os.environ.setdefault("OLLAMA_MODEL", "qwen3.5:4b")
+os.environ.setdefault("EMBEDDING_MODEL", "bge-m3")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

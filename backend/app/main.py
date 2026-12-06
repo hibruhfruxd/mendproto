@@ -11,7 +11,6 @@ from .database import init_db, SessionLocal
 from .routers import admin, audio, auth, chat, memories, personas, uploads, users
 from .seed import seed_if_empty
 from .services import stt, storage as storage_module
-from .services import memory as memory_service
 
 logger = logging.getLogger("mendaly.main")
 
@@ -114,23 +113,6 @@ def _check_tts() -> str:
     return "stub"
 
 
-def _check_chroma() -> str:
-    try:
-        config.CHROMA_PATH.mkdir(parents=True, exist_ok=True)
-        return "ok"
-    except OSError:
-        logger.warning("health: Chroma path not writable: %s", config.CHROMA_PATH)
-        return "degraded"
-
-
-def _check_mem0() -> str:
-    if memory_service._mem0 is not None:
-        return "ok"
-    if memory_service._mem0_failed:
-        return "degraded"
-    return "not_initialized"
-
-
 @app.get("/health")
 def health():
     storage = storage_module.get_storage()
@@ -141,8 +123,6 @@ def health():
         "ffmpeg": "ok" if stt.ffmpeg_available() else "missing",
         "storage_backend": config.STORAGE_BACKEND,
         "storage": storage.ping(),
-        "chroma": _check_chroma(),
-        "mem0": _check_mem0(),
     }
     degraded_keys = [
         key

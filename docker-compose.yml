@@ -1,6 +1,7 @@
 # Mendaly backend — Azure Linux VM (CPU)
-# SQLite DB, Chroma store, Mem0 history, uploads and audio all live on the
-# single `mendaly-data` volume (mounted at /data in the container).
+# SQLite DB, uploads and audio all live on the single `mendaly-data` volume
+# (mounted at /data in the container). TODO(new-model): add the new memory
+# store when the model layer is wired.
 #
 #   1. cp backend/.env.example backend/.env   (fill in real values)
 #   2. docker compose up -d --build
@@ -19,8 +20,6 @@ services:
       DATABASE_URL: sqlite:////data/mendaly.db
       UPLOAD_DIR: /data/uploads
       AUDIO_STORAGE_DIR: /data/audio
-      CHROMA_PATH: /data/chroma
-      MEM0_HISTORY_PATH: /data/mem0_history.db
       HF_HOME: /data/hf
     volumes:
       - mendaly-data:/data

@@ -27,10 +27,9 @@ def backup(dest: str | Path | None = None) -> Path:
             src.backup(dst)
         finally:
             dst.close(); src.close()
-    for name, src_dir in [("storage", config.STORAGE_DIR), ("chroma", config.CHROMA_PATH)]:
-        if src_dir.exists():
-            shutil.copytree(src_dir, root / name, dirs_exist_ok=True)
-    manifest = {"created_at": ts, "db": str(db_path), "storage": str(config.STORAGE_DIR), "chroma": str(config.CHROMA_PATH)}
+    if config.STORAGE_DIR.exists():
+        shutil.copytree(config.STORAGE_DIR, root / "storage", dirs_exist_ok=True)
+    manifest = {"created_at": ts, "db": str(db_path), "storage": str(config.STORAGE_DIR)}
     (root / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return root
 
@@ -51,15 +50,13 @@ def restore(src: str | Path, force: bool = False, confirm: str | None = None) ->
         sconn.backup(dconn)
     finally:
         dconn.close(); sconn.close()
-    for name, target in [("storage", config.STORAGE_DIR), ("chroma", config.CHROMA_PATH)]:
-        sdir = src / name
-        if not sdir.exists():
-            continue
-        target.mkdir(parents=True, exist_ok=True)
+    sdir = src / "storage"
+    if sdir.exists():
+        config.STORAGE_DIR.mkdir(parents=True, exist_ok=True)
         for child in sdir.rglob("*"):
             if child.is_file():
                 rel = child.relative_to(sdir)
-                out = target / rel
+                out = config.STORAGE_DIR / rel
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(child, out)
     return {"ok": True, "restored_from": str(src)}

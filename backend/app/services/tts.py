@@ -4,6 +4,9 @@ TTS_BACKEND:
   stub     — short generated tone WAV (default; local dev and tests)
   remote   — POST {TTS_SERVICE_URL}/synthesize (bearer TTS_SERVICE_TOKEN)
   disabled — every call raises TTSUnavailableError
+
+TODO(new-model): wire the Maya 2 Native voice engine into the remote service.
+The stub and bearer-auth remote client are intentionally kept for now.
 """
 
 import logging
@@ -23,6 +26,7 @@ class TTSUnavailableError(RuntimeError):
 
 
 def _stub_wav(seconds: float = 0.6, freq: float = 440.0, rate: int = 16000) -> bytes:
+    """Stub tone used until TODO(new-model) wires Maya 2 Native."""
     frames = b"".join(
         struct.pack("<h", int(8000 * math.sin(2 * math.pi * freq * t / rate)))
         for t in range(int(rate * seconds))
@@ -49,6 +53,7 @@ def speak(text: str, reference_audio_path: str, language: str | None = None) -> 
 
 
 def _speak_remote(text: str, reference_audio_path: str, language: str | None) -> tuple[bytes, str]:
+    """Bearer-auth remote TTS call. TODO(new-model): point at Maya 2 Native."""
     if not config.TTS_SERVICE_TOKEN:
         raise TTSUnavailableError("TTS_SERVICE_TOKEN is not set (required for TTS_BACKEND=remote)")
     try:

@@ -1,241 +1,167 @@
-﻿"""Persona-scoped memory service.
-
-Uses Mem0 (open source, self-hosted) with a local Chroma vector store and
-Ollama for both Mem0's LLM and its embedder, so no external API key is
-required. Every Mem0 call is scoped by persona_id, passed as the Mem0
-user_id, so memories never leak between personas.
-
-If Mem0 cannot initialize (Ollama down, import failure, disk issues), the
-service degrades to the previous keyword-overlap scoring over approved
-SQLite memories; it never raises into the chat path.
-"""
+﻿"""Persona-scoped memory: SQLite chunks + bge-m3 embeddings + cosine search."""
 
 import logging
-import re
-from typing import Any, Dict, List, Optional
-
-from .. import config
+import struct
+from datetime import datetime, timezone
+import builtins
+import logging
+import struct
+from ..database import SessionLocal
+from ..models import MemoryChunk
+from . import embeddings
 
 logger = logging.getLogger("mendaly.memory")
 
-_mem0 = None
-_mem0_failed = False
-
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "is", "are", "was", "were", "to", "of", "in", "on",
-    "at", "for", "with", "about", "me", "my", "i", "you", "your", "what", "how", "when",
-    "did", "do", "does", "have", "has", "had", "it", "its", "that", "this", "be", "am",
-}
+SEARCH_THRESHOLD = 0.4
+CANDIDATE_K = 12
 
 
-def _tokens(text: str) -> set:
-    return set(re.findall(r"[a-z0-9']+", (text or "").lower())) - _STOPWORDS
+def _pack(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *vec)
 
 
-def _get_mem0():
-    global _mem0, _mem0_failed
-    if _mem0 is not None or _mem0_failed:
-        return _mem0
-    try:
-        chroma_path = config.CHROMA_PATH
-        chroma_path.mkdir(parents=True, exist_ok=True)
-        from mem0 import Memory
-
-        mem0_config = {
-            "vector_store": {
-                "provider": "chroma",
-                "config": {
-                    "collection_name": "mendaly_memories",
-                    "path": str(chroma_path),
-                },
-            },
-            "llm": {
-                "provider": "ollama",
-                "config": {
-                    "model": config.MEM0_LLM_MODEL,
-                    "ollama_base_url": config.OLLAMA_BASE_URL,
-                    "temperature": 0.1,
-                    "max_tokens": 2000,
-                },
-            },
-            "embedder": {
-                "provider": "ollama",
-                "config": {
-                    "model": config.MEM0_EMBEDDER_MODEL,
-                    "ollama_base_url": config.OLLAMA_BASE_URL,
-                    "embedding_dims": 768,
-                },
-            },
-            "history_db_path": str(config.MEM0_HISTORY_PATH),
-        }
-        _mem0 = Memory.from_config(mem0_config)
-        logger.info(
-            "Mem0 initialized (llm=%s, embedder=%s, chroma=%s)",
-            config.MEM0_LLM_MODEL, config.MEM0_EMBEDDER_MODEL, chroma_path,
-        )
-    except Exception:
-        logger.warning(
-            "Mem0 unavailable â€” falling back to keyword memory search over SQLite",
-            exc_info=True,
-        )
-        _mem0_failed = True
-        _mem0 = None
-    return _mem0
-
+def _unpack(blob: bytes) -> list[float]:
+    return builtins.list(struct.unpack(f"{len(blob) // 4}f", blob))
 
 def reset_mem0_for_tests() -> None:
-    global _mem0, _mem0_failed
-    _mem0 = None
-    _mem0_failed = False
+    return None
 
 
-def _results(raw: Any) -> List[Dict[str, Any]]:
-    if isinstance(raw, dict):
-        return raw.get("results") or []
-    if isinstance(raw, list):
-        return raw
-    return []
-
-
-def _mem0_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    return {
-        "memory_id": item.get("id"),
-        "title": None,
-        "text": item.get("memory") or "",
-        "score": item.get("score"),
-        "source": "mem0",
-    }
-
-
-def _sqlite_fallback_search(db, persona_id: str, query_text: str, limit: int) -> List[Dict[str, Any]]:
-    if db is None:
+def _split(text: str, max_chars: int = 1500) -> list[str]:
+    text = (text or "").strip()
+    if not text:
         return []
-    from ..models import EnhancedTextMemory
-
-    rows = (
-        db.query(EnhancedTextMemory)
-        .filter(EnhancedTextMemory.persona_id == persona_id,
-                EnhancedTextMemory.approved_for_llm_training.is_(True))
-        .order_by(EnhancedTextMemory.approved_at.desc())
-        .all()
-    )
-    if not rows:
-        return []
-
-    query_tokens = _tokens(query_text)
-    scored = [
-        (len(query_tokens & _tokens(f"{mem.context_prompt or ''} {mem.persona_response or ''}")), mem)
-        for mem in rows
-    ]
-    keyword_scored = sorted(
-        [(score, mem) for score, mem in scored if score > 0],
-        key=lambda item: (item[0], item[1].approved_at or item[1].original_timestamp),
-        reverse=True,
-    )
-    chosen = [mem for _, mem in keyword_scored[:limit]] if keyword_scored else rows[:limit]
-    return [
-        {
-            "memory_id": mem.memory_id,
-            "title": mem.context_prompt,
-            "text": mem.persona_response or "",
-            "score": None,
-            "source": "sqlite",
-        }
-        for mem in chosen
-    ]
+    if len(text) <= max_chars:
+        return [text]
+    return [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
 
 
-def add(persona_id: str, text, metadata: Optional[Dict[str, Any]] = None) -> bool:
-    """Add an exchange to Mem0 for this persona.
+def add(persona_id: str, text, metadata=None, db=None, status: str = "approved") -> bool:
+    """Store text as chunks. Accepts a string or a list of {role, content} dicts."""
+    if isinstance(text, builtins.list):
+        parts = [
+            f"{m.get('role', 'user')}: {m.get('content', '')}"
+            for m in text
+            if m.get("content")
+        ]
+        text = "\n".join(parts)
 
-    `text` may be a string or a list of {"role", "content"} messages.
-    Returns True on success; logs and returns False when Mem0 is
-    unavailable (SQLite rows are left untouched).
-    """
-    mem0 = _get_mem0()
-    if mem0 is None:
-        logger.warning("Mem0 unavailable â€” skipping memory add for persona %s", persona_id)
+    pieces = _split(text)
+    if not pieces:
         return False
+
+    own = db is None
+    session = db or SessionLocal()
     try:
-        kwargs = {"user_id": persona_id}; 
-        if metadata: kwargs["metadata"] = metadata; 
-        mem0.add(text, **kwargs)
+        persona_user = _user_for_persona(session, persona_id)
+        vectors = embeddings.embed(pieces)
+        for piece, vec in zip(pieces, vectors):
+            session.add(MemoryChunk(
+                persona_id=persona_id,
+                user_id=persona_user,
+                source=(metadata or {}).get("source", "chat"),
+                text=piece,
+                status=status,
+                embedding=_pack(vec),
+                embedding_model=embeddings.EMBEDDING_MODEL,
+                embedding_dim=len(vec),
+                metadata_json=metadata or {},
+                created_at=datetime.now(timezone.utc),
+            ))
+        session.commit()
         return True
     except Exception:
-        logger.warning("Mem0 add failed for persona %s", persona_id, exc_info=True)
+        session.rollback()
+        logger.exception("memory.add failed for persona %s", persona_id)
         return False
+    finally:
+        if own:
+            session.close()
 
 
-def search(persona_id: str, query: str, limit: int = 5, db=None) -> List[Dict[str, Any]]:
-    mem0 = _get_mem0()
-    if mem0 is not None:
-        try:
-            raw = mem0.search(query, top_k=limit, filters={"user_id": persona_id})
-            items = [_mem0_item(item) for item in _results(raw)]
-            if items:
-                return items[:limit]
-            logger.info("Mem0 returned no memories for persona %s â€” trying SQLite fallback", persona_id)
-        except Exception:
-            logger.warning("Mem0 search failed for persona %s", persona_id, exc_info=True)
-    return _sqlite_fallback_search(db, persona_id, query, limit)
-
-
-def list(persona_id: str, limit: int = 100, db=None) -> List[Dict[str, Any]]:
-    mem0 = _get_mem0()
-    if mem0 is not None:
-        try:
-            raw = mem0.get_all(filters={"user_id": persona_id}, top_k=limit)
-            return [_mem0_item(item) for item in _results(raw)]
-        except Exception:
-            logger.warning("Mem0 list failed for persona %s", persona_id, exc_info=True)
-            return []
-    if db is None:
+def search(persona_id: str, query: str, limit: int = 5, db=None):
+    """Return up to `limit` approved chunks for the persona, ranked by cosine."""
+    if not query or not query.strip():
         return []
-    from ..models import EnhancedTextMemory
 
-    rows = (
-        db.query(EnhancedTextMemory)
-        .filter(EnhancedTextMemory.persona_id == persona_id,
-                EnhancedTextMemory.approved_for_llm_training.is_(True))
-        .order_by(EnhancedTextMemory.approved_at.desc())
-        .all()
-    )
-    return [
-        {
-            "memory_id": mem.memory_id,
-            "title": mem.context_prompt,
-            "text": mem.persona_response or "",
-            "score": None,
-            "source": "sqlite",
-        }
-        for mem in rows
-    ]
+    own = db is None
+    session = db or SessionLocal()
+    try:
+        q_vec = embeddings.embed([query])[0]
+        rows = (
+            session.query(MemoryChunk)
+            .filter(
+                MemoryChunk.persona_id == persona_id,
+                MemoryChunk.status == "approved",
+                MemoryChunk.embedding_model == embeddings.EMBEDDING_MODEL,
+            )
+            .all()
+        )
+        scored = []
+        for row in rows:
+            if not row.embedding:
+                continue
+            score = embeddings.cosine(q_vec, _unpack(row.embedding))
+            scored.append((score, row))
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        results = []
+        for score, row in scored[:CANDIDATE_K]:
+            if score < SEARCH_THRESHOLD:
+                continue
+            results.append({
+                "memory_id": row.chunk_id,
+                "text": row.text,
+                "score": round(score, 4),
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            })
+            if len(results) >= limit:
+                break
+        return results
+    except Exception:
+        logger.exception("memory.search failed for persona %s", persona_id)
+        return []
+    finally:
+        if own:
+            session.close()
+
+
+def list(persona_id: str, limit: int = 100, db=None):
+    own = db is None
+    session = db or SessionLocal()
+    try:
+        rows = (
+            session.query(MemoryChunk)
+            .filter(MemoryChunk.persona_id == persona_id)
+            .order_by(MemoryChunk.created_at.desc())
+            .limit(limit)
+            .all()
+        )
+        return [{"memory_id": r.chunk_id, "text": r.text, "status": r.status} for r in rows]
+    finally:
+        if own:
+            session.close()
 
 
 def delete(persona_id: str, memory_id: str) -> bool:
-    mem0 = _get_mem0()
-    if mem0 is not None:
-        try:
-            mem0.delete(memory_id)
-            return True
-        except Exception:
-            logger.warning("Mem0 delete failed for memory %s", memory_id, exc_info=True)
-    from ..database import SessionLocal
-    from ..models import EnhancedTextMemory
-
-    db = SessionLocal()
+    session = SessionLocal()
     try:
-        row = (
-            db.query(EnhancedTextMemory)
-            .filter(EnhancedTextMemory.memory_id == memory_id,
-                    EnhancedTextMemory.persona_id == persona_id)
-            .first()
+        n = (
+            session.query(MemoryChunk)
+            .filter(MemoryChunk.persona_id == persona_id, MemoryChunk.chunk_id == memory_id)
+            .delete()
         )
-        if not row:
-            return False
-        db.delete(row)
-        db.commit()
-        return True
+        session.commit()
+        return n > 0
+    except Exception:
+        session.rollback()
+        logger.exception("memory.delete failed")
+        return False
     finally:
-        db.close()
+        session.close()
 
+
+def _user_for_persona(session, persona_id: str):
+    from ..models import Persona
+    p = session.query(Persona).filter(Persona.persona_id == persona_id).first()
+    return p.user_id if p else None

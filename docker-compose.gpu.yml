@@ -1,9 +1,9 @@
-# Mendaly GPU host — Ollama (Qwen3-4B + nomic-embed-text) and MOSS-TTS
+# Mendaly GPU host — Ollama (qwen3.5:4b + bge-m3) and TTS server
 #
-# Host requirements: NVIDIA GPU (16-24 GB for MOSS-TTS-Local-Transformer),
-# NVIDIA driver + NVIDIA Container Toolkit, `nvidia-ctk runtime configure
-# --runtime=docker` (see DEPLOY.md). The backend VM reaches this host over
-# HTTP only; firewall ports 11434/8100 to the backend VM's private IP.
+# TODO(new-model): wire Maya 2 Native into the TTS server.
+# Host requirements: NVIDIA GPU, NVIDIA driver + NVIDIA Container Toolkit,
+# `nvidia-ctk runtime configure --runtime=docker` (see DEPLOY.md). The backend
+# VM reaches this host over HTTP only; firewall ports 11434/8100.
 #
 #   docker compose -f docker-compose.gpu.yml up -d
 #   docker compose -f docker-compose.gpu.yml logs -f ollama-pull   # watch model downloads
@@ -43,7 +43,7 @@ services:
     environment:
       OLLAMA_HOST: http://ollama:11434
     entrypoint: ["/bin/sh", "-c"]
-    command: ["ollama pull qwen3:4b && ollama pull nomic-embed-text"]
+    command: ["ollama pull qwen3.5:4b && ollama pull bge-m3"]
     restart: "no"
 
   tts-server:
@@ -55,12 +55,7 @@ services:
     environment:
       ENV: production
       TTS_SERVICE_TOKEN: ${TTS_SERVICE_TOKEN:?Set TTS_SERVICE_TOKEN in the shell or a .env file next to this compose file}
-      TTS_ENGINE: ${TTS_ENGINE:-omni_proxy}
-      TTS_MODEL_ID: ${TTS_MODEL_ID:-OpenMOSS-Team/MOSS-TTS-v1.5}
-      OMNI_BASE_URL: ${OMNI_BASE_URL:-http://127.0.0.1:8091}
-      OMNI_MODEL: ${OMNI_MODEL:-OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5}
-      OMNI_REF_TEXT: ${OMNI_REF_TEXT:-}
-      OMNI_TIMEOUT: ${OMNI_TIMEOUT:-300}
+      TTS_ENGINE: ${TTS_ENGINE:-mock}
       HF_HOME: /root/.cache/huggingface
     volumes:
       - tts-models:/root/.cache/huggingface

@@ -1,7 +1,8 @@
-"""Standalone MOSS-TTS synthesis service.
+"""Standalone TTS synthesis service.
 
 Not imported by the Mendaly backend — the backend calls this over HTTP
-(see backend/app/services/tts.py). Bearer-token protected:
+(see backend/app/services/tts.py). TODO(new-model): wire Maya 2 Native.
+Bearer-token protected:
 
     curl -X POST http://HOST:8100/synthesize \
       -H "Authorization: Bearer $TOKEN" \
@@ -21,7 +22,7 @@ from .engine import VoiceEngine
 logger = logging.getLogger("moss_tts.main")
 logging.basicConfig(level=logging.INFO)
 
-app = FastAPI(title="Mendaly MOSS-TTS", version="0.1.0")
+app = FastAPI(title="Mendaly TTS", version="0.1.0")
 
 _engine: VoiceEngine | None = None
 
@@ -43,7 +44,7 @@ def require_token(authorization: str = Header(default="")) -> None:
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "engine": config.TTS_ENGINE, "model": config.TTS_MODEL_ID if config.TTS_ENGINE == "transformers" else config.OMNI_MODEL}
+    return {"status": "ok", "engine": config.TTS_ENGINE}
 
 
 @app.post("/synthesize", dependencies=[Depends(require_token)])

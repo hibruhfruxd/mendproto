@@ -40,3 +40,13 @@ Thumbs.db
 /pyproject.toml
 
 .venv312/
+
+# Local scratch files / backups
+_tmp_*
+_rt_state.json
+*.bak
+*.recovery_*
+*.log
+*.pid
+backend/mendaly.db.*
+

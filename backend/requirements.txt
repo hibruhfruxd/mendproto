@@ -4,8 +4,7 @@ sqlalchemy==2.1.9
 alembic==1.16.5
 pydantic==2.14.4
 python-multipart==0.0.34
-mem0ai==2.2.1
-chromadb==1.5.9
+# TODO(new-model): qwen3.5:4b chat + bge-m3 embeddings via the ollama client.
 ollama==0.6.3
 faster-whisper==1.2.1
 azure-storage-blob==12.31.1

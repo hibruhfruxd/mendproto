@@ -23,21 +23,9 @@ if not TTS_SERVICE_TOKEN:
     )
 
 # Engine selection:
-#   transformers  — in-process MOSS-TTS via the official HF quick-start code path (default)
-#   omni_proxy    — forward to a vLLM-Omni / SGLang-Omni OpenAI-compatible /v1/audio/speech endpoint
-#   mock          — return a generated tone; for local dev and tests only
-TTS_ENGINE = os.getenv("TTS_ENGINE", "transformers").strip().lower()
-
-# transformers engine settings
-TTS_MODEL_ID = os.getenv("TTS_MODEL_ID", "OpenMOSS-Team/MOSS-TTS-v1.5")
-TTS_DEVICE = os.getenv("TTS_DEVICE", "cuda")
-TTS_DTYPE = os.getenv("TTS_DTYPE", "bfloat16")
-
-# omni_proxy engine settings (OpenAI-compatible MOSS serving)
-OMNI_BASE_URL = os.getenv("OMNI_BASE_URL", "http://127.0.0.1:8091").rstrip("/")
-OMNI_MODEL = os.getenv("OMNI_MODEL", "OpenMOSS-Team/MOSS-TTS-Local-Transformer-v1.5")
-OMNI_REF_TEXT = os.getenv("OMNI_REF_TEXT", "")  # required by Local-Transformer-v1.5
-OMNI_TIMEOUT = float(os.getenv("OMNI_TIMEOUT", "300"))
+#   mock          — return a generated tone; local dev, tests, and current stub
+#   maya2_native  — TODO(new-model): wire the Maya 2 Native engine
+TTS_ENGINE = os.getenv("TTS_ENGINE", "mock").strip().lower()
 
 MAX_TEXT_CHARS = int(os.getenv("MAX_TEXT_CHARS", "5000"))
 MAX_REFERENCE_BYTES = int(os.getenv("MAX_REFERENCE_BYTES", str(25 * 1024 * 1024)))

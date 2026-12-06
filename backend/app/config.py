@@ -18,10 +18,8 @@ IMAGE_STORAGE_DIR = Path(os.getenv("IMAGE_STORAGE_DIR", STORAGE_DIR / "images"))
 DOCUMENT_STORAGE_DIR = Path(os.getenv("DOCUMENT_STORAGE_DIR", STORAGE_DIR / "documents"))
 TEMP_STORAGE_DIR = Path(os.getenv("TEMP_STORAGE_DIR", STORAGE_DIR / "temporary"))
 UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", STORAGE_DIR / "uploads"))
-CHROMA_PATH = Path(os.getenv("CHROMA_PATH", STORAGE_DIR / "chroma"))
-MEM0_HISTORY_PATH = Path(os.getenv("MEM0_HISTORY_PATH", STORAGE_DIR / "mem0_history.db"))
 
-for _p in [DATA_DIR, STORAGE_DIR, AUDIO_STORAGE_DIR, IMAGE_STORAGE_DIR, DOCUMENT_STORAGE_DIR, TEMP_STORAGE_DIR, UPLOAD_DIR, CHROMA_PATH]:
+for _p in [DATA_DIR, STORAGE_DIR, AUDIO_STORAGE_DIR, IMAGE_STORAGE_DIR, DOCUMENT_STORAGE_DIR, TEMP_STORAGE_DIR, UPLOAD_DIR]:
     _p.mkdir(parents=True, exist_ok=True)
 
 _legacy_db = BASE_DIR / "mendaly.db"
@@ -66,13 +64,11 @@ CORS_ORIGINS = _parse_cors(_cors_raw) if _cors_raw else ([] if IS_PRODUCTION els
 
 HEALTH_TIMEOUT = float(os.getenv("HEALTH_TIMEOUT", "2"))
 
+# TODO(new-model): wire qwen3.5:4b for chat and bge-m3 for embeddings.
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3:4b")  # env override; default qwen3:4b
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:4b")
 OLLAMA_TIMEOUT = float(os.getenv("OLLAMA_TIMEOUT", "90"))
-
-MEM0_LLM_MODEL = os.getenv("MEM0_LLM_MODEL", OLLAMA_MODEL)
-MEM0_EMBEDDER_MODEL = os.getenv("MEM0_EMBEDDER_MODEL", "nomic-embed-text")
-# CHROMA_PATH/MEM0_HISTORY_PATH configured above via env+defaults
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "bge-m3")
 
 STT_MODEL = os.getenv("STT_MODEL", "small")
 STT_DEVICE = os.getenv("STT_DEVICE", "cpu")  # CPU by design — does not compete with Ollama

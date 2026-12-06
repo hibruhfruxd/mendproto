@@ -1,5 +1,5 @@
 ﻿from __future__ import annotations
-import os, json, shutil, sys, wave
+import shutil, wave
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -11,15 +11,10 @@ def _wav_bytes():
         wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(16000); wf.writeframes(b"\x00\x00"*16000)
     return buf.getvalue()
 
-def test_end_to_end_memory_lifecycle(monkeypatch, tmp_path):
-    # isolated env
-    db = tmp_path/"app.db"; storage=tmp_path/"storage"; chroma=tmp_path/"chroma"
-    os.environ["DATABASE_URL"]=f"sqlite:///{db.as_posix()}"
-    os.environ["STORAGE_DIR"]=str(storage); os.environ["AUDIO_STORAGE_DIR"]=str(storage/"audio")
-    os.environ["CHROMA_PATH"]=str(chroma); os.environ["MEM0_HISTORY_PATH"]=str(tmp_path/"mem0.db")
-    os.environ["ENV"]="development"; os.environ["JWT_SECRET"]="test-secret"
-    for k in list(sys.modules.keys()):
-        if k=="app" or k.startswith("app."): sys.modules.pop(k)
+def test_end_to_end_memory_lifecycle(monkeypatch):
+    # Use the suite-wide temp DB/storage from conftest. Do not purge app.* from
+    # sys.modules here: that creates duplicate module objects and poisons later
+    # tests (ingest/TTS) in the same pytest process.
     from app.database import init_db, SessionLocal
     from app.main import app
     from app.services import memory as memory_service
